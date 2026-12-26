@@ -1,0 +1,3 @@
+[submodule "official_starter"]
+	path = official_starter
+	url = https://github.com/Alpha-Z-Pte-Ltd/frontieror-challenge-starter.git
