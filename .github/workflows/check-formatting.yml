@@ -1,0 +1,27 @@
+# This workflow runs pre-commit formatting and lint checks on pushes and pull requests.
+
+name: Formatting with pre-commit
+
+on:
+  push:
+    branches: [ dev ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  build:
+    if: contains(fromJson('["wenh06", "kjs11", "DeepPSP"]'), github.repository_owner)
+
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.14"]
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check code format with pre-commit
+        uses: pre-commit/action@v3.0.1
