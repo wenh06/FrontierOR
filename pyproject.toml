@@ -29,9 +29,13 @@ dev = [
 module-name = "agent"
 module-root = ""
 
+[tool.black]
+line-length = 128
+target-version = ["py313"]
+
 [tool.ruff]
 line-length = 128
-target-version = "py314"
+target-version = "py313"
 src = [".", "toolkit/src", "toolkit/tests"]
 extend-exclude = ["official_starter", "toolkit"]
 
