@@ -11,6 +11,7 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal, Protocol
@@ -168,9 +169,10 @@ class LLMUsage(BaseModel):
 
 
 class UsageTracker:
-    """Accumulates token usage and call counts across multiple LLM calls."""
+    """Thread-safe accumulator for token usage and call counts across LLM calls."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
@@ -180,35 +182,37 @@ class UsageTracker:
         self.by_provider: dict[str, dict[str, int]] = {}
 
     def record(self, response: LLMResponse) -> None:
-        self.calls += 1
         usage = response.usage
-        self.input_tokens += usage.input_tokens
-        self.output_tokens += usage.output_tokens
-        self.reasoning_tokens += usage.reasoning_tokens
-        self.cached_tokens += usage.cached_tokens
-        self.total_tokens += usage.total_tokens
-
         key = response.provider or "unknown"
-        bucket = self.by_provider.setdefault(
-            key,
-            {"calls": 0, "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0},
-        )
-        bucket["calls"] += 1
-        bucket["input_tokens"] += usage.input_tokens
-        bucket["output_tokens"] += usage.output_tokens
-        bucket["reasoning_tokens"] += usage.reasoning_tokens
-        bucket["total_tokens"] += usage.total_tokens
+        with self._lock:
+            self.calls += 1
+            self.input_tokens += usage.input_tokens
+            self.output_tokens += usage.output_tokens
+            self.reasoning_tokens += usage.reasoning_tokens
+            self.cached_tokens += usage.cached_tokens
+            self.total_tokens += usage.total_tokens
+
+            bucket = self.by_provider.setdefault(
+                key,
+                {"calls": 0, "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0},
+            )
+            bucket["calls"] += 1
+            bucket["input_tokens"] += usage.input_tokens
+            bucket["output_tokens"] += usage.output_tokens
+            bucket["reasoning_tokens"] += usage.reasoning_tokens
+            bucket["total_tokens"] += usage.total_tokens
 
     def summary(self) -> dict[str, Any]:
-        return {
-            "calls": self.calls,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "reasoning_tokens": self.reasoning_tokens,
-            "cached_tokens": self.cached_tokens,
-            "total_tokens": self.total_tokens,
-            "by_provider": self.by_provider,
-        }
+        with self._lock:
+            return {
+                "calls": self.calls,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
+                "cached_tokens": self.cached_tokens,
+                "total_tokens": self.total_tokens,
+                "by_provider": {k: dict(v) for k, v in self.by_provider.items()},
+            }
 
 
 class LLMResponse(BaseModel):

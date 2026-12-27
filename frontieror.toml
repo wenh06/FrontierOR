@@ -13,7 +13,18 @@ requirements = []
 [agent]
 # The function `frontieror find-algorithms` runs for each problem. The rest of this table reaches it as `settings`.
 entry = "agent:find_algorithm"
-max_attempts = 5
+
+# Multi-stage discovery & evolution workflow parameters.
+[agent.workflow]
+num_strategies = 2         # Distinct OR paradigms explored per problem (e.g. exact/decomp vs anytime heuristic)
+parallel_strategies = true # Generate/repair initial strategies concurrently (Runner serializes sandbox timing)
+max_fix_attempts = 3       # Repair iterations per candidate on static/runtime/checker failures
+evolution_rounds = 2       # Post-portfolio evolutionary optimization & cross-pollination rounds
+stress_mode = "auto"       # "auto" (tiny-only problems), "always", or "off"
+stress_time_limit_s = 20   # Per-instance time limit for synthetic stress tests
+stress_max_instances = 2   # Max synthetic stress instances generated per problem
+escalate_on_failure = true # Auto-invoke `escalate` tier (deepseek-v4-pro) only when stuck
+problem_budget_s = 2400.0  # Soft per-problem wall-clock budget (40 min; supports full effort="max" + evolution)
 
 # Role-based failover chains. Providers without a configured API key in `.env` are skipped automatically.
 [agent.roles]

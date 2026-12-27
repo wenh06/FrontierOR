@@ -156,6 +156,8 @@ logs
 saved_models
 eval_res
 runs/
+benchmarks
+benchmarks/
 
 cache/*
 !cache/.keep
