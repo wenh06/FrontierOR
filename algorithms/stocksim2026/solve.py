@@ -1,579 +1,2242 @@
-"""Solver for Joint Replenishment of Perishables Under Branching Demand — stocksim2026.
-
-Strategy:
-1. Exact O(B * N * H) DFS tree evaluator computing the exact integer replay cost over all 2^days
-   paths and verifying every hard constraint (regular/express volume, minimums, horizon arrivals,
-   per-path express-day cap, pre-sales cold capacity, strict FIFO sales, terminal disposal).
-2. Exact strict-FIFO MILP in HiGHS for small/medium trees (B * N * H <= 4000), capturing exact
-   supplier fixed fees, threshold rebates, express fees, path express limits, and strict FIFO via
-   cumulative-stock indicators.
-3. Fast relaxed-MILP + top-down strict-FIFO repair + subtree coordinate descent / local search
-   for larger trees (and as anytime polish), always verifying exact integer objective via DFS replay.
-"""
-
-from __future__ import annotations
-
+import math
 import time
 
-import highspy
 import numpy as np
-from scipy.sparse import csc_matrix
+
+try:
+    import highspy
+except Exception:
+    highspy = None
+
+_BIG = 1.0e30
+_INF_INT = 4_000_000_000_000_000_000
 
 
-def evaluate_tree(d: dict, regular: list[list[int]], express: list[list[int]]) -> int | None:
-    """Exact O(B * N * H) DFS evaluator matching feasibility_check.replay() bit-for-bit.
-
-    Returns exact integer total cost across all 2^days paths, or None if any hard constraint fails.
-    """
-    T = int(d["days"])
-    items = d["items"]
-    suppliers = d["suppliers"]
-    n = len(items)
-    B = (1 << T) - 1
-    cold_cap = int(d["cold_capacity"])
-    reg_cap = d["regular_capacity"]
-    exp_cap = d["express_capacity"]
-    max_exp_days = int(d["express_days"])
-    exp_fee = int(d["express_fee"])
-    demand = d["demand"]
-
-    # 1. Local node order constraints & order pricing
-    node_cost = [0] * B
-    node_uses_exp = [0] * B
-    for node in range(B):
-        day = (node + 1).bit_length() - 1
-        r_row = regular[node]
-        e_row = express[node]
-        r_vol = 0
-        e_vol = 0
-        c_ord = 0
-        c_exp = 0
-        sup_packs: dict[int, int] = {}
-        used_e = 0
-        for j in range(n):
-            q = r_row[j]
-            e = e_row[j]
-            if q < 0 or e < 0:
-                return None
-            it = items[j]
-            pv = it["pack"] * it["volume"]
-            if q:
-                if day + it["lead"] >= T or q < it["minimum"]:
-                    return None
-                r_vol += q * pv
-                c_ord += q * it["regular"]
-                s = it["supplier"]
-                sup_packs[s] = sup_packs.get(s, 0) + q
-            if e:
-                used_e = 1
-                e_vol += e * pv
-                c_exp += e * it["express"]
-        if r_vol > reg_cap[day] or e_vol > exp_cap[day]:
-            return None
-        for s, packs in sup_packs.items():
-            sup = suppliers[s]
-            c_ord += sup["fee"]
-            if packs >= sup["threshold"]:
-                c_ord -= packs * sup["rebate"]
-        if used_e:
-            c_exp += exp_fee
-        node_cost[node] = c_ord + c_exp
-        node_uses_exp[node] = used_e
-
-    # 2. DFS across tree nodes (visits each node ONCE; exact weighted sum over 2^T paths)
-    init_lots = [list(it["initial"]) for it in items]
-    init_receipts = [[0] * n for _ in range(T)]
-    vols = [int(it["volume"]) for it in items]
-    packs_arr = [int(it["pack"]) for it in items]
-    leads = [int(it["lead"]) for it in items]
-    lost_c = [int(it["lost"]) for it in items]
-    hold_c = [int(it["hold"]) for it in items]
-    exp_c = [int(it["expire"]) for it in items]
-
-    total = 0
-
-    def dfs(node: int, day: int, lots: list[list[int]], receipts: list[list[int]], exp_used: int) -> bool:
-        nonlocal total
-        exp_used += node_uses_exp[node]
-        if exp_used > max_exp_days:
-            return False
-
-        weight_node = 1 << (T - day)
-        total += weight_node * node_cost[node]
-
-        r_row = regular[node]
-        e_row = express[node]
-
-        # Schedule future regular arrivals and apply today's arrivals (in fresh bucket H-1)
-        next_receipts = [list(r) for r in receipts]
-        cur_lots = [list(lt) for lt in lots]
-        occupied = 0
-        for j in range(n):
-            q = r_row[j]
-            if q:
-                next_receipts[day + leads[j]][j] += q * packs_arr[j]
-            fresh = next_receipts[day][j] + e_row[j] * packs_arr[j]
-            if fresh:
-                cur_lots[j][-1] += fresh
-            occupied += vols[j] * sum(cur_lots[j])
-
-        if occupied > cold_cap:
-            return False
-
-        weight_edge = 1 << (T - 1 - day)
-        for bit in (0, 1):
-            edge = 2 * node + bit
-            dem_row = demand[edge]
-            edge_cost = 0
-            child_lots: list[list[int]] = []
-            for j in range(n):
-                lt = list(cur_lots[j])
-                req = dem_row[j]
-                H = len(lt)
-                for r in range(H):
-                    if req == 0:
-                        break
-                    take = req if req < lt[r] else lt[r]
-                    lt[r] -= take
-                    req -= take
-                edge_cost += req * lost_c[j]
-                edge_cost += lt[0] * exp_c[j]
-                surv = lt[1:]
-                edge_cost += sum(surv) * hold_c[j]
-                if day == T - 1:
-                    # Terminal disposal after final hold charge
-                    edge_cost += sum(surv) * exp_c[j]
-                else:
-                    child_lots.append([*surv, 0])
-
-            total += weight_edge * edge_cost
-            if day < T - 1 and not dfs(edge + 1, day + 1, child_lots, next_receipts, exp_used):
-                return False
-        return True
-
-    if not dfs(0, 0, init_lots, init_receipts, 0):
-        return None
-    return int(total)
+class _Timeout(Exception):
+    pass
 
 
-def _solve_milp(d: dict, time_budget: float, strict_fifo: bool) -> tuple[list[list[int]], list[list[int]]] | None:
-    """Build and solve exact (or relaxed-FIFO) MILP in HiGHS."""
-    T = int(d["days"])
-    items = d["items"]
-    suppliers = d["suppliers"]
-    n = len(items)
-    S = len(suppliers)
-    B = (1 << T) - 1
-    cold_cap = int(d["cold_capacity"])
-    reg_cap = [int(v) for v in d["regular_capacity"]]
-    exp_cap = [int(v) for v in d["express_capacity"]]
-    max_exp_days = int(d["express_days"])
-    exp_fee = int(d["express_fee"])
-    demand = d["demand"]
+class _MB:
+    __slots__ = (
+        "cost",
+        "lb",
+        "ub",
+        "integer",
+        "rows",
+        "cols",
+        "vals",
+        "rlb",
+        "rub",
+        "infeas",
+    )
 
-    # Helper to find ancestor at `steps` levels above `node`
-    def ancestor(node: int, steps: int) -> int:
-        cur = node
-        for _ in range(steps):
-            cur = (cur - 1) >> 1
-        return cur
+    def __init__(self):
+        self.cost = []
+        self.lb = []
+        self.ub = []
+        self.integer = []
+        self.rows = []
+        self.cols = []
+        self.vals = []
+        self.rlb = []
+        self.rub = []
+        self.infeas = False
 
-    # Variable registration
-    col_cost: list[float] = []
-    col_lb: list[float] = []
-    col_ub: list[float] = []
-    col_int: list[bool] = []
-
-    def add_var(cost: float, lb: float, ub: float, is_int: bool) -> int:
-        idx = len(col_cost)
-        col_cost.append(cost)
-        col_lb.append(lb)
-        col_ub.append(ub)
-        col_int.append(is_int)
+    def add_var(self, lb, ub, cost=0.0, integer=False):
+        idx = len(self.cost)
+        self.cost.append(float(cost))
+        self.lb.append(float(lb))
+        self.ub.append(float(ub))
+        self.integer.append(1 if integer else 0)
         return idx
 
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    row_lb: list[float] = []
-    row_ub: list[float] = []
+    def add_obj(self, var, coef):
+        if var >= 0 and coef != 0.0:
+            self.cost[var] += float(coef)
 
-    def add_row(terms: list[tuple[int, float]], lb: float, ub: float) -> None:
-        r_idx = len(row_lb)
-        row_lb.append(lb)
-        row_ub.append(ub)
-        for c_idx, v in terms:
-            if v != 0.0:
-                rows.append(r_idx)
-                cols.append(c_idx)
-                vals.append(v)
+    def add_row(self, terms, lb, ub):
+        clean = []
+        for v, c in terms:
+            if v >= 0 and c != 0.0:
+                clean.append((v, float(c)))
+        if not clean:
+            if lb > 1.0e-7 or ub < -1.0e-7:
+                self.infeas = True
+            return
+        rid = len(self.rlb)
+        self.rlb.append(float(lb))
+        self.rub.append(float(ub))
+        rows = self.rows
+        cols = self.cols
+        vals = self.vals
+        for v, c in clean:
+            rows.append(rid)
+            cols.append(v)
+            vals.append(c)
 
-    q_var = [[0] * n for _ in range(B)]
-    e_var = [[0] * n for _ in range(B)]
-    v_exp = [0] * B
 
-    sup_items: list[list[int]] = [[] for _ in range(S)]
-    for j, it in enumerate(items):
-        sup_items[int(it["supplier"])].append(j)
-
-    # Order variables & local node constraints
-    for node in range(B):
-        day = (node + 1).bit_length() - 1
-        w_node = float(1 << (T - day))
-
-        # Express indicator
-        v_exp[node] = add_var(w_node * exp_fee, 0.0, 1.0, True)
-        exp_terms = []
-        reg_terms = []
-        exp_cnt_terms = []
-        max_exp_packs_node = 0
-
-        for j, it in enumerate(items):
-            pv = int(it["pack"]) * int(it["volume"])
-            # Max regular packs
-            max_q = min(reg_cap[day] // pv, cold_cap // pv) if day + int(it["lead"]) < T and pv > 0 else 0
-            if max_q < int(it["minimum"]):
-                max_q = 0
-
-            qj = add_var(w_node * float(it["regular"]), 0.0, float(max_q), True)
-            q_var[node][j] = qj
-            if max_q > 0:
-                reg_terms.append((qj, float(pv)))
-                if int(it["minimum"]) > 1:
-                    uj = add_var(0.0, 0.0, 1.0, True)
-                    add_row([(qj, 1.0), (uj, -float(it["minimum"]))], 0.0, highspy.kHighsInf)
-                    add_row([(qj, 1.0), (uj, -float(max_q))], -highspy.kHighsInf, 0.0)
-
-            # Max express packs
-            max_e = min(exp_cap[day] // pv, cold_cap // pv) if pv > 0 else 0
-            ej = add_var(w_node * float(it["express"]), 0.0, float(max_e), True)
-            e_var[node][j] = ej
-            if max_e > 0:
-                exp_terms.append((ej, float(pv)))
-                exp_cnt_terms.append((ej, 1.0))
-                max_exp_packs_node += max_e
-
-        if reg_terms:
-            add_row(reg_terms, -highspy.kHighsInf, float(reg_cap[day]))
-        if exp_terms:
-            add_row(exp_terms, -highspy.kHighsInf, float(exp_cap[day]))
-            add_row([*exp_cnt_terms, (v_exp[node], -float(max_exp_packs_node))], -highspy.kHighsInf, 0.0)
-        else:
-            col_ub[v_exp[node]] = 0.0
-
-        # Supplier fee & threshold rebate
-        for s, j_list in enumerate(sup_items):
-            sup = suppliers[s]
-            max_s_packs = sum(int(col_ub[q_var[node][j]]) for j in j_list)
-            if max_s_packs <= 0:
-                continue
-            z_sup = add_var(w_node * float(sup["fee"]), 0.0, 1.0, True)
-            s_terms = [(q_var[node][j], 1.0) for j in j_list if col_ub[q_var[node][j]] > 0]
-            add_row([*s_terms, (z_sup, -float(max_s_packs))], -highspy.kHighsInf, 0.0)
-
-            rebate = int(sup["rebate"])
-            thresh = int(sup["threshold"])
-            if rebate > 0 and max_s_packs >= thresh:
-                w_reb = add_var(0.0, 0.0, 1.0, True)
-                r_packs = add_var(-w_node * float(rebate), 0.0, float(max_s_packs), False)
-                # P_s >= thresh * w_reb
-                add_row([*s_terms, (w_reb, -float(thresh))], 0.0, highspy.kHighsInf)
-                # r_packs <= P_s
-                add_row([(r_packs, 1.0), *[(c, -1.0) for c, _ in s_terms]], -highspy.kHighsInf, 0.0)
-                # r_packs <= max_s_packs * w_reb
-                add_row([(r_packs, 1.0), (w_reb, -float(max_s_packs))], -highspy.kHighsInf, 0.0)
-
-    # Per-path express-day limits at bottom-level nodes (day == T-1)
-    first_leaf_node = (1 << (T - 1)) - 1
-    for leaf_node in range(first_leaf_node, B):
-        anc_terms = []
-        cur = leaf_node
-        while True:
-            anc_terms.append((v_exp[cur], 1.0))
-            if cur == 0:
-                break
-            cur = (cur - 1) >> 1
-        add_row(anc_terms, -highspy.kHighsInf, float(max_exp_days))
-
-    # Inventory variables I[node][j][r] (pre-sales stock at node, age bucket r=0..H-1, 0=oldest)
-    I_var: list[list[list[int]]] = [[[] for _ in range(n)] for _ in range(B)]
-    for node in range(B):
-        day = (node + 1).bit_length() - 1
-        cold_terms = []
-        for j, it in enumerate(items):
-            H = len(it["initial"])
-            vol_j = int(it["volume"])
-            max_units_j = cold_cap // max(vol_j, 1)
-            buckets = [add_var(0.0, 0.0, float(max_units_j), False) for _ in range(H)]
-            I_var[node][j] = buckets
-            for r in range(H):
-                cold_terms.append((buckets[r], float(vol_j)))
-
-            if node == 0:
-                # Day 0: initial lots + day 0 express into freshest bucket H-1
-                for r in range(H - 1):
-                    val = float(it["initial"][r])
-                    col_lb[buckets[r]] = val
-                    col_ub[buckets[r]] = val
-                add_row(
-                    [(buckets[H - 1], 1.0), (e_var[0][j], -float(it["pack"]))],
-                    float(it["initial"][H - 1]),
-                    float(it["initial"][H - 1]),
-                )
-            else:
-                # Fresh bucket H-1 receives express today + regular placed `lead` days ago
-                lead = int(it["lead"])
-                rhs_terms = [(buckets[H - 1], 1.0), (e_var[node][j], -float(it["pack"]))]
-                if day >= lead:
-                    anc = ancestor(node, lead)
-                    rhs_terms.append((q_var[anc][j], -float(it["pack"])))
-                add_row(rhs_terms, 0.0, 0.0)
-        add_row(cold_terms, -highspy.kHighsInf, float(cold_cap))
-
-    # Sales, lost sales, expiry, holding, transitions along every edge
-    for node in range(B):
-        day = (node + 1).bit_length() - 1
-        w_edge = float(1 << (T - 1 - day))
-        for bit in (0, 1):
-            edge = 2 * node + bit
-            child = edge + 1
-            for j, it in enumerate(items):
-                H = len(it["initial"])
-                dem = int(demand[edge][j])
-                vol_j = int(it["volume"])
-                max_u = cold_cap // max(vol_j, 1)
-                buckets = I_var[node][j]
-
-                s_vars = [add_var(0.0, 0.0, float(min(dem, max_u)), False) for _ in range(H)]
-                lost_v = add_var(w_edge * float(it["lost"]), 0.0, float(dem), False)
-
-                # sum_r s_r + lost = dem
-                add_row([*[(sv, 1.0) for sv in s_vars], (lost_v, 1.0)], float(dem), float(dem))
-
-                # s_r <= I_r
-                for r in range(H):
-                    add_row([(s_vars[r], 1.0), (buckets[r], -1.0)], -highspy.kHighsInf, 0.0)
-
-                # Strict FIFO indicators (delta_r = 1 => bucket r fully depleted before selling from r+1.. or taking lost)
-                if strict_fifo and dem > 0:
-                    for r in range(H):
-                        # If delta_r == 1: I_r - s_r <= 0  (bucket r is 100% sold)
-                        # If delta_r == 0: sum_{k>r} s_k + lost <= 0 (nothing sold from fresher buckets or lost)
-                        delta_r = add_var(0.0, 0.0, 1.0, True)
-                        # I_r - s_r <= max_u * (1 - delta_r)  => I_r - s_r + max_u * delta_r <= max_u
-                        add_row(
-                            [(buckets[r], 1.0), (s_vars[r], -1.0), (delta_r, float(max_u))],
-                            -highspy.kHighsInf,
-                            float(max_u),
-                        )
-                        later_terms = [(s_vars[k], 1.0) for k in range(r + 1, H)] + [(lost_v, 1.0)]
-                        add_row([*later_terms, (delta_r, -float(dem))], -highspy.kHighsInf, 0.0)
-
-                # Bucket 0 expires if unsold
-                exp0 = add_var(w_edge * float(it["expire"]), 0.0, float(max_u), False)
-                add_row([(exp0, 1.0), (buckets[0], -1.0), (s_vars[0], 1.0)], 0.0, 0.0)
-
-                # Surviving buckets r = 1..H-1 incur hold (+ terminal expire if day == T-1)
-                surv_cost = w_edge * float(it["hold"] + (it["expire"] if day == T - 1 else 0))
-                for r in range(1, H):
-                    if day < T - 1:
-                        nxt_i = I_var[child][j][r - 1]
-                        col_cost[nxt_i] += surv_cost
-                        # I_child[r-1] = I_node[r] - s_r
-                        add_row([(nxt_i, 1.0), (buckets[r], -1.0), (s_vars[r], 1.0)], 0.0, 0.0)
-                    else:
-                        rem_v = add_var(surv_cost, 0.0, float(max_u), False)
-                        add_row([(rem_v, 1.0), (buckets[r], -1.0), (s_vars[r], 1.0)], 0.0, 0.0)
-
-    num_vars = len(col_cost)
-    num_rows = len(row_lb)
-    mat = csc_matrix((vals, (rows, cols)), shape=(num_rows, num_vars), dtype=np.float64)
-
-    h = highspy.Highs()
-    h.silent()
-    h.setOptionValue("threads", 2)
-    h.setOptionValue("time_limit", max(0.5, time_budget))
-    h.setOptionValue("mip_rel_gap", 1e-6)
-    h.setOptionValue("mip_abs_gap", 0.5)
-
-    lp = highspy.HighsLp()
-    lp.num_col_ = num_vars
-    lp.num_row_ = num_rows
-    lp.col_cost_ = np.asarray(col_cost, dtype=np.float64)
-    lp.col_lower_ = np.asarray(col_lb, dtype=np.float64)
-    lp.col_upper_ = np.asarray(col_ub, dtype=np.float64)
-    lp.row_lower_ = np.asarray(row_lb, dtype=np.float64)
-    lp.row_upper_ = np.asarray(row_ub, dtype=np.float64)
-    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
-    lp.a_matrix_.start_ = mat.indptr.astype(np.int32)
-    lp.a_matrix_.index_ = mat.indices.astype(np.int32)
-    lp.a_matrix_.value_ = mat.data
-    lp.integrality_ = [highspy.HighsVarType.kInteger if is_i else highspy.HighsVarType.kContinuous for is_i in col_int]
-
-    h.passModel(lp)
-    h.run()
-
-    info = h.getInfo()
-    sol = h.getSolution()
-    if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible or len(sol.col_value) != num_vars:
+def _solve_highs(mb, time_budget):
+    if highspy is None or mb.infeas or time_budget <= 0.15:
         return None
 
-    cv = sol.col_value
-    regular = [[round(cv[q_var[node][j]]) for j in range(n)] for node in range(B)]
-    express = [[round(cv[e_var[node][j]]) for j in range(n)] for node in range(B)]
-    return regular, express
+    nvars = len(mb.cost)
+    nrows = len(mb.rlb)
+    if nvars == 0:
+        return None
 
+    try:
+        costs = list(mb.cost)
+        max_abs = 0.0
+        for c in costs:
+            ac = abs(c)
+            if ac > max_abs:
+                max_abs = ac
+        if max_abs > 1.0e12:
+            scale = max_abs / 1.0e10
+            col_cost = np.asarray([c / scale for c in costs], dtype=np.float64)
+        else:
+            col_cost = np.asarray(costs, dtype=np.float64)
 
-def _repair_cold_capacity(
-    d: dict, regular: list[list[int]], express: list[list[int]]
-) -> tuple[list[list[int]], list[list[int]]]:
-    """Ensure feasibility under strict FIFO by trimming offending express/regular orders if needed."""
-    regular = [list(r) for r in regular]
-    express = [list(r) for r in express]
-    if evaluate_tree(d, regular, express) is not None:
-        return regular, express
+        if nrows > 0:
+            try:
+                from scipy.sparse import csc_matrix
+            except Exception:
+                return None
+            mat = csc_matrix(
+                (
+                    np.asarray(mb.vals, dtype=np.float64),
+                    (
+                        np.asarray(mb.rows, dtype=np.int64),
+                        np.asarray(mb.cols, dtype=np.int64),
+                    ),
+                ),
+                shape=(nrows, nvars),
+            )
+            start = mat.indptr.astype(np.int32)
+            index = mat.indices.astype(np.int32)
+            value = mat.data
+            row_lower = np.asarray(mb.rlb, dtype=np.float64)
+            row_upper = np.asarray(mb.rub, dtype=np.float64)
+        else:
+            start = np.zeros(nvars + 1, dtype=np.int32)
+            index = np.zeros(0, dtype=np.int32)
+            value = np.zeros(0, dtype=np.float64)
+            row_lower = np.zeros(0, dtype=np.float64)
+            row_upper = np.zeros(0, dtype=np.float64)
 
-    T = int(d["days"])
-    n = len(d["items"])
-    B = (1 << T) - 1
-    # Trim non-zero orders from bottom up until feasible
-    for node in range(B - 1, -1, -1):
-        for j in range(n):
-            while express[node][j] > 0:
-                express[node][j] -= 1
-                if evaluate_tree(d, regular, express) is not None:
-                    return regular, express
-            if regular[node][j] > 0:
-                saved = regular[node][j]
-                regular[node][j] = 0
-                if evaluate_tree(d, regular, express) is not None:
-                    return regular, express
-                # Keep zeroed since it caused infeasibility
-                _ = saved
-    return [[0] * n for _ in range(B)], [[0] * n for _ in range(B)]
+        lp = highspy.HighsLp()
+        lp.num_col_ = nvars
+        lp.num_row_ = nrows
+        lp.col_cost_ = col_cost
+        lp.col_lower_ = np.asarray(mb.lb, dtype=np.float64)
+        lp.col_upper_ = np.asarray(mb.ub, dtype=np.float64)
+        lp.row_lower_ = row_lower
+        lp.row_upper_ = row_upper
+        lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+        lp.a_matrix_.start_ = start
+        lp.a_matrix_.index_ = index
+        lp.a_matrix_.value_ = value
+        lp.integrality_ = [highspy.HighsVarType.kInteger if x else highspy.HighsVarType.kContinuous for x in mb.integer]
 
+        h = highspy.Highs()
+        try:
+            h.silent()
+        except Exception:
+            try:
+                h.setOptionValue("output_flag", False)
+            except Exception:
+                pass
+        try:
+            h.setOptionValue("threads", 2)
+        except Exception:
+            pass
+        try:
+            h.setOptionValue("mip_rel_gap", 1.0e-7)
+        except Exception:
+            pass
+        try:
+            h.setOptionValue("mip_abs_gap", 1.0)
+        except Exception:
+            pass
+        try:
+            h.setOptionValue("time_limit", max(0.2, float(time_budget)))
+        except Exception:
+            pass
 
-def _coordinate_polish(
-    d: dict,
-    regular: list[list[int]],
-    express: list[list[int]],
-    best_cost: int,
-    deadline: float,
-) -> tuple[list[list[int]], list[list[int]], int]:
-    """Fast coordinate-descent polish directly against exact evaluate_tree()."""
-    T = int(d["days"])
-    n = len(d["items"])
-    B = (1 << T) - 1
-    items = d["items"]
-    reg_cap = d["regular_capacity"]
-    exp_cap = d["express_capacity"]
+        h.passModel(lp)
+        h.run()
 
-    regular = [list(r) for r in regular]
-    express = [list(r) for r in express]
+        info = h.getInfo()
+        try:
+            status = info.primal_solution_status
+            if status != highspy.SolutionStatus.kSolutionStatusFeasible:
+                return None
+        except Exception:
+            pass
 
-    for _ in range(3):
-        improved = False
-        for node in range(B):
-            if time.monotonic() >= deadline:
-                return regular, express, best_cost
-            day = (node + 1).bit_length() - 1
-            for j in range(n):
-                if time.monotonic() >= deadline:
-                    return regular, express, best_cost
-                it = items[j]
-                pv = it["pack"] * it["volume"]
-                # Try express adjustments
-                cur_e = express[node][j]
-                max_e = exp_cap[day] // max(pv, 1)
-                for cand_e in {max(0, cur_e - 1), min(max_e, cur_e + 1), 0}:
-                    if cand_e == cur_e:
-                        continue
-                    express[node][j] = cand_e
-                    c = evaluate_tree(d, regular, express)
-                    if c is not None and c < best_cost:
-                        best_cost = c
-                        cur_e = cand_e
-                        improved = True
-                    else:
-                        express[node][j] = cur_e
-
-                # Try regular adjustments
-                if day + it["lead"] < T:
-                    cur_q = regular[node][j]
-                    max_q = reg_cap[day] // max(pv, 1)
-                    mn = it["minimum"]
-                    cands_q = {0, min(max_q, max(mn, cur_q + 1))}
-                    if cur_q > mn:
-                        cands_q.add(cur_q - 1)
-                    for cand_q in cands_q:
-                        if cand_q == cur_q or (cand_q > 0 and cand_q < mn):
-                            continue
-                        regular[node][j] = cand_q
-                        c = evaluate_tree(d, regular, express)
-                        if c is not None and c < best_cost:
-                            best_cost = c
-                            cur_q = cand_q
-                            improved = True
-                        else:
-                            regular[node][j] = cur_q
-        if not improved:
-            break
-    return regular, express, best_cost
+        sol = h.getSolution()
+        cv = getattr(sol, "col_value", None)
+        if cv is None or len(cv) != nvars:
+            return None
+        return np.asarray(cv, dtype=np.float64)
+    except Exception:
+        return None
 
 
 def solve(instance: dict, time_limit_s: int) -> dict:
-    start = time.monotonic()
-    deadline = start + max(1.0, float(time_limit_s) - 3.5)
+    t0 = time.monotonic()
+    tl = float(time_limit_s)
+    budget = max(0.8, min(tl - 1.5, 0.88 * tl))
+    hard_deadline = t0 + budget
+    reserve = min(4.0, max(0.5, 0.06 * tl))
+    decision_deadline = hard_deadline - reserve
 
-    T = int(instance["days"])
-    n = len(instance["items"])
+    T = int(instance.get("days", 0))
+    items = instance.get("items", [])
+    N = len(items)
+
+    if T <= 0:
+        return {"regular": [], "express": [], "objective_value": 0}
+
     B = (1 << T) - 1
-    max_H = max(len(it["initial"]) for it in instance["items"])
+    if N == 0:
+        return {
+            "regular": [[] for _ in range(B)],
+            "express": [[] for _ in range(B)],
+            "objective_value": 0,
+        }
 
-    # Guaranteed feasible baseline: zero orders
-    best_reg = [[0] * n for _ in range(B)]
-    best_exp = [[0] * n for _ in range(B)]
-    base_cost = evaluate_tree(instance, best_reg, best_exp)
-    best_cost = base_cost if base_cost is not None else 0
+    cold_cap = int(instance["cold_capacity"])
+    reg_caps = [int(x) for x in instance["regular_capacity"]]
+    exp_caps = [int(x) for x in instance["express_capacity"]]
+    express_days = int(instance["express_days"])
+    express_fee = int(instance["express_fee"])
 
-    size_metric = B * n * max_H
-    rem = deadline - time.monotonic()
+    suppliers = instance.get("suppliers", [])
+    S = len(suppliers)
+    sup_fee = [int(s["fee"]) for s in suppliers]
+    sup_thresh = [int(s["threshold"]) for s in suppliers]
+    sup_rebate = [int(s["rebate"]) for s in suppliers]
+    sup_items = [[] for _ in range(S)]
 
-    # 1. Exact strict-FIFO MILP for small/medium trees
-    if size_metric <= 5000 and rem > 1.0:
-        res = _solve_milp(instance, min(rem * 0.80, 42.0), strict_fifo=True)
-        if res is not None:
-            cand_r, cand_e = res
-            c = evaluate_tree(instance, cand_r, cand_e)
-            if c is not None and c < best_cost:
-                best_reg, best_exp, best_cost = cand_r, cand_e, c
+    init_lots = []
+    Hlist = [0] * N
+    pack = [0] * N
+    volume = [0] * N
+    pack_volume = [0] * N
+    supplier_id = [0] * N
+    lead = [0] * N
+    minimum = [0] * N
+    reg_price = [0] * N
+    exp_price = [0] * N
+    hold_cost = [0] * N
+    expire_cost = [0] * N
+    lost_cost = [0] * N
 
-    # 2. If large tree (or strict MILP didn't beat baseline), try relaxed MILP + strict-FIFO repair
-    rem = deadline - time.monotonic()
-    if (size_metric > 5000 or best_cost == base_cost) and B * n <= 12_000 and rem > 1.5:
-        res = _solve_milp(instance, min(rem * 0.65, 30.0), strict_fifo=False)
-        if res is not None:
-            cand_r, cand_e = _repair_cold_capacity(instance, res[0], res[1])
-            c = evaluate_tree(instance, cand_r, cand_e)
-            if c is not None and c < best_cost:
-                best_reg, best_exp, best_cost = cand_r, cand_e, c
+    for j, it in enumerate(items):
+        arr = np.asarray(it["initial"], dtype=np.int64).ravel()
+        init_lots.append(arr)
+        Hlist[j] = int(arr.size)
+        pack[j] = int(it["pack"])
+        volume[j] = int(it["volume"])
+        pack_volume[j] = pack[j] * volume[j]
+        supplier_id[j] = int(it["supplier"])
+        lead[j] = int(it["lead"])
+        minimum[j] = int(it["minimum"])
+        reg_price[j] = int(it["regular"])
+        exp_price[j] = int(it["express"])
+        hold_cost[j] = int(it["hold"])
+        expire_cost[j] = int(it["expire"])
+        lost_cost[j] = int(it["lost"])
+        sid = supplier_id[j]
+        if 0 <= sid < S:
+            sup_items[sid].append(j)
 
-    # 3. Coordinate polish if time remains and not tiny proven-optimal
-    rem = deadline - time.monotonic()
-    if size_metric > 200 and rem > 1.0:
-        best_reg, best_exp, best_cost = _coordinate_polish(instance, best_reg, best_exp, best_cost, deadline)
+    dem = np.ascontiguousarray(np.asarray(instance["demand"], dtype=np.int64).T)
 
-    # Exact integer recompute matching feasibility_check.replay()
-    final_cost = evaluate_tree(instance, best_reg, best_exp)
-    if final_cost is None:
-        best_reg = [[0] * n for _ in range(B)]
-        best_exp = [[0] * n for _ in range(B)]
-        final_cost = evaluate_tree(instance, best_reg, best_exp) or 0
+    day32 = np.empty(B, dtype=np.int32)
+    for d in range(T):
+        st = (1 << d) - 1
+        en = (1 << (d + 1)) - 1
+        day32[st:en] = d
+
+    M_units = [0] * N
+    for j in range(N):
+        if volume[j] > 0:
+            M_units[j] = max(0, cold_cap // volume[j])
+
+    Qmax = [[0] * N for _ in range(T)]
+    Emax = [[0] * N for _ in range(T)]
+    for j in range(N):
+        pvj = pack_volume[j]
+        Pj = max(1, pack[j])
+        max_dem_j = int(dem[j].max()) if dem[j].size else 0
+        safe_packs = max(1, int(math.ceil(max_dem_j / float(Pj))) * (T + 2) + 2)
+
+        for d in range(T):
+            if d + lead[j] < T:
+                if pvj > 0:
+                    qm = min(reg_caps[d] // pvj, cold_cap // pvj)
+                else:
+                    qm = safe_packs
+                if minimum[j] > 0 and qm < minimum[j]:
+                    qm = 0
+                Qmax[d][j] = max(0, int(qm))
+
+            if express_days > 0:
+                if pvj > 0:
+                    em = min(exp_caps[d] // pvj, cold_cap // pvj)
+                else:
+                    em = safe_packs
+                Emax[d][j] = max(0, int(em))
+
+    for j in range(N):
+        if volume[j] <= 0:
+            mxq = max(Qmax[d][j] for d in range(T)) if T > 0 else 0
+            mxe = max(Emax[d][j] for d in range(T)) if T > 0 else 0
+            M_units[j] = max(
+                1,
+                int(init_lots[j].sum()) + T * (mxq + mxe) * max(1, pack[j]) + int(dem[j].max()) * 2 + 1,
+            )
+
+    q = np.zeros((N, B), dtype=np.int64)
+    e = np.zeros((N, B), dtype=np.int64)
+
+    reg_vol = np.zeros(B, dtype=np.int64)
+    exp_vol = np.zeros(B, dtype=np.int64)
+    sup_packs = np.zeros((max(S, 1), B), dtype=np.int64)
+    express_count = np.zeros(B, dtype=np.int32)
+    total_occ = np.zeros(B, dtype=np.int64)
+
+    def run_item(j, qrow=None, erow=None, want_states=False, deadline=None):
+        if qrow is None:
+            qrow = q[j]
+        if erow is None:
+            erow = e[j]
+
+        H = Hlist[j]
+        L = lead[j]
+        Lj = L if 0 < L < T else 1
+        P = pack[j]
+        volj = volume[j]
+        regp = reg_price[j]
+        expp = exp_price[j]
+        holdc = hold_cost[j]
+        expirec = expire_cost[j]
+        lostc = lost_cost[j]
+
+        inv = init_lots[j].reshape(1, H).copy()
+        pend = np.zeros((1, Lj), dtype=np.int64)
+
+        prevol = np.zeros(B, dtype=np.int64)
+        inv_st = np.zeros((B, H), dtype=np.int64) if want_states else None
+        pend_st = np.zeros((B, Lj), dtype=np.int64) if want_states else None
+
+        total_cost = 0
+
+        for d in range(T):
+            if deadline is not None and time.monotonic() > deadline:
+                raise _Timeout()
+
+            M = 1 << d
+            st = M - 1
+            en = st + M
+
+            if want_states:
+                inv_st[st:en] = inv
+                pend_st[st:en] = pend
+
+            qv = qrow[st:en]
+            ev = erow[st:en]
+
+            avail = inv.copy()
+            fresh = ev * P + pend[:, 0]
+            if L <= 0:
+                fresh = fresh + qv * P
+            avail[:, -1] += fresh
+
+            prevol[st:en] = avail.sum(axis=1, dtype=np.int64) * volj
+
+            action = qv * regp + ev * expp
+            total_cost += int(action.sum(dtype=np.int64)) * (1 << (T - d))
+
+            a2 = np.empty((2 * M, H), dtype=np.int64)
+            a2[0::2] = avail
+            a2[1::2] = avail
+
+            rem = dem[j, 2 * st : 2 * en].copy()
+            for h in range(H):
+                avh = a2[:, h]
+                take = np.minimum(avh, rem)
+                a2[:, h] = avh - take
+                rem -= take
+
+            if H > 1:
+                surv = a2[:, 1:].sum(axis=1, dtype=np.int64)
+            else:
+                surv = np.zeros(2 * M, dtype=np.int64)
+
+            edge_cost = rem * lostc + a2[:, 0] * expirec + surv * holdc
+            if d == T - 1:
+                edge_cost = edge_cost + surv * expirec
+
+            total_cost += int(edge_cost.sum(dtype=np.int64)) * (1 << (T - d - 1))
+
+            if d < T - 1:
+                next_inv = np.zeros((2 * M, H), dtype=np.int64)
+                if H > 1:
+                    next_inv[:, :-1] = a2[:, 1:]
+
+                base_pend = np.zeros((M, Lj), dtype=np.int64)
+                if Lj > 1:
+                    base_pend[:, :-1] = pend[:, 1:]
+                if 0 < L < T:
+                    base_pend[:, Lj - 1] += qv * P
+
+                next_pend = np.empty((2 * M, Lj), dtype=np.int64)
+                next_pend[0::2] = base_pend
+                next_pend[1::2] = base_pend
+
+                inv = next_inv
+                pend = next_pend
+
+        return prevol, int(total_cost), inv_st, pend_st
+
+    def evaluate_plan(qmat, emat, do_check=False, deadline=None):
+        sup_tmp = np.zeros((max(S, 1), B), dtype=np.int64)
+        anyexp = np.zeros(B, dtype=bool)
+        occ = np.zeros(B, dtype=np.int64)
+        regv = np.zeros(B, dtype=np.int64) if do_check else None
+        expv = np.zeros(B, dtype=np.int64) if do_check else None
+
+        feasible = True
+        item_cost = 0
+
+        for j in range(N):
+            pv, ic, _, _ = run_item(j, qmat[j], emat[j], want_states=False, deadline=deadline)
+            item_cost += ic
+            occ += pv
+
+            qj = qmat[j]
+            ej = emat[j]
+            sid = supplier_id[j]
+            if 0 <= sid < S:
+                sup_tmp[sid] += qj
+            anyexp |= ej > 0
+
+            if do_check:
+                if np.any(qj < 0) or np.any(ej < 0):
+                    feasible = False
+
+                nz = qj > 0
+                if np.any(nz):
+                    if np.any(nz & ((day32 + lead[j]) >= T)):
+                        feasible = False
+                    if minimum[j] > 0 and np.any(nz & (qj < minimum[j])):
+                        feasible = False
+
+                if pack_volume[j] != 0:
+                    regv += qj * pack_volume[j]
+                    expv += ej * pack_volume[j]
+
+        if np.any(occ > cold_cap):
+            feasible = False
+
+        shared = np.zeros(B, dtype=np.int64)
+        for s in range(S):
+            P = sup_tmp[s]
+            if sup_fee[s] != 0:
+                shared += (P > 0).astype(np.int64) * sup_fee[s]
+            if sup_rebate[s] != 0:
+                shared -= np.where(P >= sup_thresh[s], P * sup_rebate[s], 0).astype(np.int64)
+        shared += anyexp.astype(np.int64) * express_fee
+
+        shared_sum = 0
+        for d in range(T):
+            st = (1 << d) - 1
+            en = (1 << (d + 1)) - 1
+            shared_sum += int(shared[st:en].sum(dtype=np.int64)) * (1 << (T - d))
+
+        if do_check:
+            for d in range(T):
+                st = (1 << d) - 1
+                en = (1 << (d + 1)) - 1
+                if np.any(regv[st:en] > reg_caps[d]):
+                    feasible = False
+                if np.any(expv[st:en] > exp_caps[d]):
+                    feasible = False
+
+            any_i = anyexp.astype(np.int32)
+            used_level = any_i[0:1]
+            if np.any(used_level > express_days):
+                feasible = False
+            for d in range(1, T):
+                M = 1 << d
+                st = M - 1
+                used_level = np.repeat(used_level, 2) + any_i[st : st + M]
+                if np.any(used_level > express_days):
+                    feasible = False
+                    break
+
+        return int(item_cost + shared_sum), feasible
+
+    def rebuild_aux_current():
+        nonlocal reg_vol, exp_vol, express_count, total_occ
+        reg_vol.fill(0)
+        exp_vol.fill(0)
+        sup_packs.fill(0)
+        express_count.fill(0)
+        total_occ.fill(0)
+
+        for j in range(N):
+            pvj = pack_volume[j]
+            if pvj != 0:
+                reg_vol += q[j] * pvj
+                exp_vol += e[j] * pvj
+            sid = supplier_id[j]
+            if 0 <= sid < S:
+                sup_packs[sid] += q[j]
+            express_count += (e[j] > 0).astype(np.int32)
+            pv, _, _, _ = run_item(j, q[j], e[j], want_states=False, deadline=None)
+            total_occ += pv
+
+    zero_item_cost = 0
+    for j in range(N):
+        pv, c, _, _ = run_item(j, q[j], e[j], want_states=False, deadline=None)
+        total_occ += pv
+        zero_item_cost += c
+    zero_obj = int(zero_item_cost)
+    cur_obj = zero_obj
+
+    def repair_plan(cand_q, cand_e, repair_deadline):
+        try:
+            cand_q = np.asarray(cand_q, dtype=np.int64).copy()
+            cand_e = np.asarray(cand_e, dtype=np.int64).copy()
+
+            np.maximum(cand_q, 0, out=cand_q)
+            np.maximum(cand_e, 0, out=cand_e)
+
+            for j in range(N):
+                nz = cand_q[j] > 0
+                if np.any(nz):
+                    bad = nz & (((day32 + lead[j]) >= T) | (cand_q[j] < minimum[j]))
+                    if np.any(bad):
+                        cand_q[j, bad] = 0
+
+            repair_order = sorted(
+                range(N),
+                key=lambda j: (
+                    (lost_cost[j] + expire_cost[j] + 1.0) / max(1, volume[j]),
+                    -pack_volume[j],
+                ),
+            )
+
+            regv = np.zeros(B, dtype=np.int64)
+            expv = np.zeros(B, dtype=np.int64)
+            for j in range(N):
+                pvj = pack_volume[j]
+                if pvj != 0:
+                    regv += cand_q[j] * pvj
+                    expv += cand_e[j] * pvj
+
+            def trim_row_at(b, cap, is_reg):
+                arr = regv if is_reg else expv
+                v = int(arr[b])
+                guard = 0
+                while v > cap:
+                    guard += 1
+                    if guard > 100000:
+                        return False
+
+                    chosen = -1
+                    best_key = None
+                    for j in repair_order:
+                        pvj = pack_volume[j]
+                        if pvj <= 0:
+                            continue
+                        val = int(cand_q[j, b] if is_reg else cand_e[j, b])
+                        if val <= 0:
+                            continue
+                        key = (
+                            (lost_cost[j] + expire_cost[j] + 1.0) / max(1, volume[j]),
+                            -pvj,
+                        )
+                        if chosen < 0 or key < best_key:
+                            chosen = j
+                            best_key = key
+
+                    if chosen < 0:
+                        return False
+
+                    pvj = pack_volume[chosen]
+                    need_packs = max(1, int(math.ceil((v - cap) / float(pvj))))
+
+                    if is_reg:
+                        val = int(cand_q[chosen, b])
+                        mn = minimum[chosen]
+                        if val > mn:
+                            max_dec = val - mn
+                            qty = min(max_dec, need_packs)
+                            new_val = val - qty
+                            if new_val > 0 and new_val < mn:
+                                qty = val
+                                new_val = 0
+                        else:
+                            qty = val
+                            new_val = 0
+                        cand_q[chosen, b] = new_val
+                        regv[b] -= qty * pvj
+                        v = int(regv[b])
+                    else:
+                        val = int(cand_e[chosen, b])
+                        qty = min(val, need_packs)
+                        cand_e[chosen, b] = val - qty
+                        expv[b] -= qty * pvj
+                        v = int(expv[b])
+                return True
+
+            for d in range(T):
+                st = (1 << d) - 1
+                en = (1 << (d + 1)) - 1
+
+                bad_r = np.nonzero(regv[st:en] > reg_caps[d])[0]
+                for off in bad_r:
+                    if not trim_row_at(st + int(off), reg_caps[d], True):
+                        return False
+
+                bad_e = np.nonzero(expv[st:en] > exp_caps[d])[0]
+                for off in bad_e:
+                    if not trim_row_at(st + int(off), exp_caps[d], False):
+                        return False
+
+            if N > 0:
+                used_level = None
+                for d in range(T):
+                    M = 1 << d
+                    st = M - 1
+                    en = st + M
+
+                    if d == 0:
+                        parent_after = np.zeros(1, dtype=np.int32)
+                    else:
+                        parent_after = np.repeat(used_level, 2)
+
+                    cur_any = np.any(cand_e[:, st:en] > 0, axis=0)
+                    over = (parent_after.astype(np.int32) + cur_any.astype(np.int32)) > express_days
+                    if np.any(over):
+                        bad_nodes = np.nonzero(over)[0] + st
+                        cand_e[:, bad_nodes] = 0
+                        cur_any = cur_any.copy()
+                        cur_any[over] = False
+                    used_level = parent_after + cur_any.astype(np.int32)
+
+            if time.monotonic() > repair_deadline:
+                return False
+
+            prevols = [None] * N
+            total = np.zeros(B, dtype=np.int64)
+            for j in range(N):
+                pv, _, _, _ = run_item(
+                    j,
+                    cand_q[j],
+                    cand_e[j],
+                    want_states=False,
+                    deadline=repair_deadline,
+                )
+                prevols[j] = pv
+                total += pv
+
+            def dec_reg_at(j, b, need_vol):
+                val = int(cand_q[j, b])
+                if val <= 0:
+                    return 0
+                pvj = pack_volume[j]
+                if pvj <= 0:
+                    return 0
+                mn = minimum[j]
+                need_packs = max(1, int(math.ceil(need_vol / float(pvj))))
+
+                if val > mn:
+                    max_dec = val - mn
+                    qty = min(max_dec, need_packs)
+                    new_val = val - qty
+                    if new_val > 0 and new_val < mn:
+                        qty = val
+                        new_val = 0
+                else:
+                    qty = val
+                    new_val = 0
+
+                cand_q[j, b] = new_val
+                return qty * pvj
+
+            def dec_exp_at(j, b, need_vol):
+                val = int(cand_e[j, b])
+                if val <= 0:
+                    return 0
+                pvj = pack_volume[j]
+                if pvj <= 0:
+                    return 0
+                need_packs = max(1, int(math.ceil(need_vol / float(pvj))))
+                qty = min(val, need_packs)
+                cand_e[j, b] = val - qty
+                return qty * pvj
+
+            guard = 0
+            while True:
+                guard += 1
+                if guard > 6000 or time.monotonic() > repair_deadline:
+                    return False
+
+                viol = np.nonzero(total > cold_cap)[0]
+                if viol.size == 0:
+                    break
+
+                b = int(viol[0])
+                d = int(day32[b])
+                excess = int(total[b] - cold_cap)
+                changed = set()
+
+                for j in repair_order:
+                    if excess <= 0:
+                        break
+                    if cand_e[j, b] > 0:
+                        freed = dec_exp_at(j, b, excess)
+                        if freed > 0:
+                            excess -= freed
+                            changed.add(j)
+
+                if excess > 0:
+                    for j in repair_order:
+                        if excess <= 0:
+                            break
+                        L = lead[j]
+                        if d >= L:
+                            anc = (((b + 1) >> L) - 1) if L > 0 else b
+                            if anc >= 0 and cand_q[j, anc] > 0:
+                                freed = dec_reg_at(j, anc, excess)
+                                if freed > 0:
+                                    excess -= freed
+                                    changed.add(j)
+
+                cur = b
+                da = d
+                while cur > 0 and excess > 0:
+                    cur = (cur - 1) // 2
+                    da -= 1
+                    step = d - da
+
+                    for j in repair_order:
+                        if excess <= 0:
+                            break
+                        Hj = Hlist[j]
+                        if step <= Hj - 1 and cand_e[j, cur] > 0:
+                            freed = dec_exp_at(j, cur, excess)
+                            if freed > 0:
+                                excess -= freed
+                                changed.add(j)
+
+                        L = lead[j]
+                        if L <= step <= L + Hj - 1 and cand_q[j, cur] > 0:
+                            freed = dec_reg_at(j, cur, excess)
+                            if freed > 0:
+                                excess -= freed
+                                changed.add(j)
+
+                if excess > 0 and not changed:
+                    return False
+
+                for j in changed:
+                    newpv, _, _, _ = run_item(
+                        j,
+                        cand_q[j],
+                        cand_e[j],
+                        want_states=False,
+                        deadline=repair_deadline,
+                    )
+                    total += newpv - prevols[j]
+                    prevols[j] = newpv
+
+            return cand_q, cand_e
+        except _Timeout:
+            return None
+        except Exception:
+            return None
+
+    prefix_cache = [None] * N
+
+    def get_prefix(j):
+        cached = prefix_cache[j]
+        if cached is not None:
+            return cached
+
+        ps = []
+        pq = []
+        for d in range(T):
+            M = 1 << d
+            st = M - 1
+            rows = dem[j, 2 * st : 2 * st + 2 * M].reshape(M, 2)
+            sums = rows.sum(axis=1, dtype=np.int64)
+
+            pref = np.zeros(M + 1, dtype=np.int64)
+            np.cumsum(sums, out=pref[1:])
+
+            sq = (rows * rows).sum(axis=1, dtype=np.int64)
+            prefq = np.zeros(M + 1, dtype=np.int64)
+            np.cumsum(sq, out=prefq[1:])
+
+            ps.append(pref)
+            pq.append(prefq)
+
+        prefix_cache[j] = (ps, pq)
+        return ps, pq
+
+    def eval_candidate(j, dd, qroot, eroot, inv_st, pend_st, other_occ, deadline):
+        H = Hlist[j]
+        L = lead[j]
+        Lj = L if 0 < L < T else 1
+        P = pack[j]
+        volj = volume[j]
+        regp = reg_price[j]
+        expp = exp_price[j]
+        holdc = hold_cost[j]
+        expirec = expire_cost[j]
+        lostc = lost_cost[j]
+
+        M = 1 << dd
+        st = M - 1
+
+        inv = inv_st[st : st + M].copy()
+        pend = pend_st[st : st + M].copy()
+
+        root_total = np.zeros(M, dtype=np.int64)
+        feas = np.ones(M, dtype=bool)
+
+        block = 1
+        k = dd
+
+        while True:
+            if deadline is not None and time.monotonic() > deadline:
+                raise _Timeout()
+
+            count = inv.shape[0]
+            startk = (1 << k) - 1
+
+            if k == dd:
+                qv = qroot
+                ev = eroot
+            else:
+                qv = q[j, startk : startk + count]
+                ev = e[j, startk : startk + count]
+
+            avail = inv.copy()
+            fresh = ev * P + pend[:, 0]
+            if L <= 0:
+                fresh = fresh + qv * P
+            avail[:, -1] += fresh
+
+            action = qv * regp + ev * expp
+            wn = 1 << (T - k)
+            root_total += action.reshape(M, block).sum(axis=1, dtype=np.int64) * wn
+
+            ownvol = avail.sum(axis=1, dtype=np.int64) * volj
+            bad = ownvol + other_occ[startk : startk + count] > cold_cap
+            feas &= ~bad.reshape(M, block).any(axis=1)
+
+            if not np.any(feas):
+                return root_total, feas
+
+            a2 = np.empty((2 * count, H), dtype=np.int64)
+            a2[0::2] = avail
+            a2[1::2] = avail
+
+            rem = dem[j, 2 * startk : 2 * startk + 2 * count].copy()
+            for h in range(H):
+                avh = a2[:, h]
+                take = np.minimum(avh, rem)
+                a2[:, h] = avh - take
+                rem -= take
+
+            if H > 1:
+                surv = a2[:, 1:].sum(axis=1, dtype=np.int64)
+            else:
+                surv = np.zeros(2 * count, dtype=np.int64)
+
+            edge_cost = rem * lostc + a2[:, 0] * expirec + surv * holdc
+            if k == T - 1:
+                edge_cost = edge_cost + surv * expirec
+
+            we = 1 << (T - k - 1)
+            root_total += edge_cost.reshape(M, 2 * block).sum(axis=1, dtype=np.int64) * we
+
+            if k == T - 1:
+                break
+
+            next_inv = np.zeros((2 * count, H), dtype=np.int64)
+            if H > 1:
+                next_inv[:, :-1] = a2[:, 1:]
+
+            base_pend = np.zeros((count, Lj), dtype=np.int64)
+            if Lj > 1:
+                base_pend[:, :-1] = pend[:, 1:]
+            if 0 < L < T:
+                base_pend[:, Lj - 1] += qv * P
+
+            pend_next = np.empty((2 * count, Lj), dtype=np.int64)
+            pend_next[0::2] = base_pend
+            pend_next[1::2] = base_pend
+
+            inv = next_inv
+            pend = pend_next
+            block *= 2
+            k += 1
+
+        return root_total, feas
+
+    def propagate_states_one_level(j, dd, inv_st, pend_st):
+        H = Hlist[j]
+        L = lead[j]
+        Lj = L if 0 < L < T else 1
+        P = pack[j]
+
+        M = 1 << dd
+        st = M - 1
+        en = st + M
+
+        inv = inv_st[st:en].copy()
+        pend = pend_st[st:en].copy()
+        qv = q[j, st:en]
+        ev = e[j, st:en]
+
+        avail = inv.copy()
+        fresh = ev * P + pend[:, 0]
+        if L <= 0:
+            fresh = fresh + qv * P
+        avail[:, -1] += fresh
+
+        a2 = np.empty((2 * M, H), dtype=np.int64)
+        a2[0::2] = avail
+        a2[1::2] = avail
+
+        rem = dem[j, 2 * st : 2 * en].copy()
+        for h in range(H):
+            avh = a2[:, h]
+            take = np.minimum(avh, rem)
+            a2[:, h] = avh - take
+            rem -= take
+
+        next_inv = np.zeros((2 * M, H), dtype=np.int64)
+        if H > 1:
+            next_inv[:, :-1] = a2[:, 1:]
+
+        base_pend = np.zeros((M, Lj), dtype=np.int64)
+        if Lj > 1:
+            base_pend[:, :-1] = pend[:, 1:]
+        if 0 < L < T:
+            base_pend[:, Lj - 1] += qv * P
+
+        next_pend = np.empty((2 * M, Lj), dtype=np.int64)
+        next_pend[0::2] = base_pend
+        next_pend[1::2] = base_pend
+
+        nst = (1 << (dd + 1)) - 1
+        inv_st[nst : nst + 2 * M] = next_inv
+        pend_st[nst : nst + 2 * M] = next_pend
+
+    def optimize_item(j, mode, deadline):
+        nonlocal total_occ
+
+        H = Hlist[j]
+        L = lead[j]
+        Lj = L if 0 < L < T else 1
+        P = pack[j]
+        pvj = pack_volume[j]
+        sid = supplier_id[j]
+        regpj = reg_price[j]
+        exppj = exp_price[j]
+        minpj = minimum[j]
+
+        try:
+            prevol_old, _, inv_st, pend_st = run_item(j, None, None, want_states=True, deadline=deadline)
+        except _Timeout:
+            return 0, False, True
+        except Exception:
+            raise
+
+        other_occ = total_occ - prevol_old
+        pref_s, pref_sq = get_prefix(j)
+
+        quota_binding = 0 <= express_days < T
+        downmax = None
+        used_all = None
+        used_top = None
+
+        if quota_binding:
+            anyexp = (express_count > 0).astype(np.int32)
+            downmax = np.zeros(B, dtype=np.int32)
+
+            for dd in range(T - 1, -1, -1):
+                M = 1 << dd
+                st = M - 1
+                en = st + M
+                if dd == T - 1:
+                    downmax[st:en] = anyexp[st:en]
+                else:
+                    nst = (1 << (dd + 1)) - 1
+                    childmax = downmax[nst : nst + 2 * M].reshape(M, 2).max(axis=1)
+                    downmax[st:en] = anyexp[st:en] + childmax
+
+            if mode == "bottomup":
+                used_all = np.zeros(B, dtype=np.int32)
+                for dd in range(1, T):
+                    prev_st = (1 << (dd - 1)) - 1
+                    prev_cnt = 1 << (dd - 1)
+                    cur_st = (1 << dd) - 1
+                    parent_after = used_all[prev_st : prev_st + prev_cnt] + (
+                        express_count[prev_st : prev_st + prev_cnt] > 0
+                    ).astype(np.int32)
+                    used_all[cur_st : cur_st + 2 * prev_cnt] = np.repeat(parent_after, 2)
+            else:
+                used_top = np.zeros(1, dtype=np.int32)
+
+        if B <= 2048:
+            qlim, elim = 9, 8
+        elif B <= 8192:
+            qlim, elim = 7, 7
+        elif B <= 32768:
+            qlim, elim = 5, 6
+        else:
+            qlim, elim = 4, 5
+
+        def process_depth(dd, used_slice, childmax):
+            M = 1 << dd
+            st = M - 1
+            en = st + M
+
+            qcur = q[j, st:en].copy()
+            ecur = e[j, st:en].copy()
+            inv_root = inv_st[st:en]
+            pend_root = pend_st[st:en]
+
+            dpair = dem[j, 2 * st : 2 * en].reshape(M, 2)
+            d0 = dpair[:, 0]
+            d1 = dpair[:, 1]
+
+            if pvj > 0:
+                room_reg = reg_caps[dd] - (reg_vol[st:en] - qcur * pvj)
+                maxq = np.maximum(0, room_reg // pvj)
+                room_exp = exp_caps[dd] - (exp_vol[st:en] - ecur * pvj)
+                maxe = np.maximum(0, room_exp // pvj)
+            else:
+                maxq = np.full(M, 10**9, dtype=np.int64)
+                maxe = np.full(M, 10**9, dtype=np.int64)
+
+            maxq = np.minimum(maxq, int(Qmax[dd][j]))
+            maxe = np.minimum(maxe, int(Emax[dd][j]))
+
+            qlist = []
+
+            def push_q(arr, upmin=False):
+                if len(qlist) >= qlim:
+                    return
+                arr = np.asarray(arr, dtype=np.int64)
+                arr = np.maximum(arr, 0)
+
+                over = arr > maxq
+                if np.any(over):
+                    repl = np.where(maxq >= minpj, maxq, 0)
+                    arr = np.where(over, repl, arr)
+
+                if upmin and minpj > 0:
+                    arr = np.where(
+                        (arr > 0) & (arr < minpj) & (maxq >= minpj),
+                        minpj,
+                        arr,
+                    )
+
+                arr = np.where((arr > 0) & (arr < minpj), 0, arr)
+
+                if np.array_equal(arr, qcur):
+                    return
+                for old in qlist:
+                    if np.array_equal(arr, old):
+                        return
+                qlist.append(arr)
+
+            horizon_ok = (dd + L < T) and (Qmax[dd][j] > 0)
+            qmean = None
+            qsafe = None
+            qcum2 = None
+            qlow = None
+
+            if horizon_ok and L > 0 and P > 0:
+                proj = inv_root.astype(np.float64).copy()
+
+                for k in range(L):
+                    tday = dd + k
+                    width = 1 << k
+                    starts_idx = np.arange(M, dtype=np.int64) * width
+                    pref = pref_s[tday]
+                    vals = pref[starts_idx + width] - pref[starts_idx]
+                    avg = vals.astype(np.float64) / float(2 * width)
+
+                    if k == 0:
+                        proj[:, -1] += ecur * P + pend_root[:, 0]
+                    else:
+                        proj[:, -1] += pend_root[:, k]
+
+                    remf = avg
+                    for h in range(H):
+                        take = np.minimum(proj[:, h], remf)
+                        proj[:, h] -= take
+                        remf -= take
+
+                    if H > 1:
+                        newp = np.zeros_like(proj)
+                        newp[:, :-1] = proj[:, 1:]
+                        proj = newp
+                    else:
+                        proj = np.zeros_like(proj)
+
+                tarr = dd + L
+                width = 1 << L
+                starts_idx = np.arange(M, dtype=np.int64) * width
+                ps = pref_s[tarr]
+                pq = pref_sq[tarr]
+
+                s1 = (ps[starts_idx + width] - ps[starts_idx]).astype(np.float64)
+                s2 = (pq[starts_idx + width] - pq[starts_idx]).astype(np.float64)
+                denom = float(2 * width)
+
+                mean_arr = s1 / denom
+                mean_sq = s2 / denom
+                var_arr = np.maximum(0.0, mean_sq - mean_arr * mean_arr)
+                sigma = np.sqrt(var_arr)
+
+                stock_proj = proj.sum(axis=1)
+
+                qmean = np.ceil(np.maximum(0.0, mean_arr - stock_proj) / float(P) - 1.0e-12).astype(np.int64)
+
+                qsafe = np.ceil(np.maximum(0.0, mean_arr + 0.75 * sigma - stock_proj) / float(P) - 1.0e-12).astype(np.int64)
+
+                qlow = np.ceil(np.maximum(0.0, mean_arr - 0.50 * sigma - stock_proj) / float(P) - 1.0e-12).astype(np.int64)
+
+                if tarr + 1 < T:
+                    w2 = width * 2
+                    starts2 = np.arange(M, dtype=np.int64) * w2
+                    ps2 = pref_s[tarr + 1]
+                    s_next = (ps2[starts2 + w2] - ps2[starts2]).astype(np.float64) / float(2 * w2)
+                    qcum2 = np.ceil(np.maximum(0.0, mean_arr + s_next - stock_proj) / float(P) - 1.0e-12).astype(np.int64)
+
+            qmin_arr = np.full(M, max(1, minpj), dtype=np.int64)
+            qplus = np.minimum(qcur + 1, maxq)
+            qminus = np.maximum(qcur - 1, 0)
+            zeros = np.zeros(M, dtype=np.int64)
+
+            qthr_arr = None
+            if 0 <= sid < S and sup_rebate[sid] > 0:
+                Pbase = sup_packs[sid, st:en]
+                other_p = Pbase - qcur
+                need = int(sup_thresh[sid]) - other_p
+                reachable = (need > 0) & (need <= maxq)
+                if np.any(reachable):
+                    qthr_arr = np.where(
+                        reachable,
+                        np.maximum(need, minpj if minpj > 0 else 1),
+                        qcur,
+                    )
+
+            qmax_arr = None
+            if 0 <= sid < S and sup_rebate[sid] > regpj:
+                qmax_arr = maxq.copy()
+
+            if mode == "topdown":
+                if qmean is not None:
+                    push_q(qmean, True)
+                push_q(zeros, False)
+                if qsafe is not None:
+                    push_q(qsafe, True)
+                if qcum2 is not None:
+                    push_q(qcum2, True)
+                if qthr_arr is not None:
+                    push_q(qthr_arr, True)
+                push_q(qmin_arr, False)
+                push_q(qplus, False)
+                push_q(qminus, False)
+                if qlow is not None:
+                    push_q(qlow, True)
+                if qmax_arr is not None:
+                    push_q(qmax_arr, False)
+            else:
+                push_q(qminus, False)
+                push_q(qplus, False)
+                push_q(zeros, False)
+                if qmean is not None:
+                    push_q(qmean, True)
+                if qsafe is not None:
+                    push_q(qsafe, True)
+                if qcum2 is not None:
+                    push_q(qcum2, True)
+                if qthr_arr is not None:
+                    push_q(qthr_arr, True)
+                push_q(qmin_arr, False)
+                if qlow is not None:
+                    push_q(qlow, True)
+                if qmax_arr is not None:
+                    push_q(qmax_arr, False)
+
+            sfee = sup_fee[sid] if (0 <= sid < S) else 0
+            sthr = sup_thresh[sid] if (0 <= sid < S) else 0
+            sreb = sup_rebate[sid] if (0 <= sid < S) else 0
+            if 0 <= sid < S:
+                Pbase_sup = sup_packs[sid, st:en]
+            else:
+                Pbase_sup = np.zeros(M, dtype=np.int64)
+
+            def supplier_delta(qc):
+                if not (0 <= sid < S):
+                    return np.zeros(M, dtype=np.int64)
+                Pn = Pbase_sup + (qc - qcur)
+                old_fee = (Pbase_sup > 0).astype(np.int64) * sfee
+                new_fee = (Pn > 0).astype(np.int64) * sfee
+                if sreb != 0:
+                    old_reb = np.where(Pbase_sup >= sthr, Pbase_sup * sreb, 0).astype(np.int64)
+                    new_reb = np.where(Pn >= sthr, Pn * sreb, 0).astype(np.int64)
+                else:
+                    old_reb = 0
+                    new_reb = 0
+                return (new_fee - old_fee) - (new_reb - old_reb)
+
+            try:
+                base_cost, base_feas = eval_candidate(j, dd, qcur, ecur, inv_st, pend_st, other_occ, deadline)
+            except _Timeout:
+                return 0, False, True
+
+            timed = False
+            best = np.where(base_feas, base_cost, _INF_INT).astype(np.int64)
+            qbest = qcur.copy()
+            wn = np.int64(1 << (T - dd))
+
+            for qc in qlist:
+                if time.monotonic() > deadline:
+                    timed = True
+                    break
+                try:
+                    simc, feas = eval_candidate(j, dd, qc, ecur, inv_st, pend_st, other_occ, deadline)
+                except _Timeout:
+                    timed = True
+                    break
+
+                total = simc + supplier_delta(qc) * wn
+                better = feas & (total < best)
+                if np.any(better):
+                    qbest = np.where(better, qc, qbest)
+                    best = np.where(better, total, best)
+
+            shared_q = supplier_delta(qbest)
+            ebest = ecur.copy()
+
+            if (not timed) and express_days > 0 and np.any(maxe > 0) and P > 0:
+                stock_now = inv_root.sum(axis=1, dtype=np.int64) + pend_root[:, 0]
+                if L <= 0:
+                    stock_now = stock_now + qbest * P
+
+                short0 = np.maximum(0, d0 - stock_now)
+                short1 = np.maximum(0, d1 - stock_now)
+
+                cover_max = (np.maximum(short0, short1) + P - 1) // P
+                cover_avg = (short0 + short1 + 2 * P - 1) // (2 * P)
+
+                cover2_max = None
+                cover2_avg = None
+                if dd < T - 1:
+                    nst = (1 << (dd + 1)) - 1
+                    td = dem[j, 2 * nst : 2 * nst + 4 * M].reshape(M, 2, 2)
+                    max_cum = np.maximum(
+                        d0 + td[:, 0, :].max(axis=1),
+                        d1 + td[:, 1, :].max(axis=1),
+                    )
+                    sum_cum4 = (d0 + d1) * 2 + td.sum(axis=(1, 2))
+                    mean_cum4 = sum_cum4.astype(np.float64) / 4.0
+
+                    cover2_max = np.ceil(np.maximum(0.0, max_cum - stock_now) / float(P)).astype(np.int64)
+                    cover2_avg = np.ceil(np.maximum(0.0, mean_cum4 - stock_now) / float(P)).astype(np.int64)
+
+                elist = []
+
+                def push_e(arr):
+                    if len(elist) >= elim:
+                        return
+                    arr = np.asarray(arr, dtype=np.int64)
+                    arr = np.maximum(arr, 0)
+                    arr = np.minimum(arr, maxe)
+                    if np.array_equal(arr, ecur):
+                        return
+                    for old in elist:
+                        if np.array_equal(arr, old):
+                            return
+                    elist.append(arr)
+
+                eplus = np.minimum(ecur + 1, maxe)
+                eminus = np.maximum(ecur - 1, 0)
+                ezero = np.zeros(M, dtype=np.int64)
+
+                if mode == "topdown":
+                    push_e(cover_max)
+                    push_e(ezero)
+                    push_e(cover_avg)
+                    if cover2_max is not None:
+                        push_e(cover2_max)
+                    push_e(eplus)
+                    push_e(eminus)
+                    if cover2_avg is not None:
+                        push_e(cover2_avg)
+                else:
+                    push_e(eminus)
+                    push_e(eplus)
+                    push_e(ezero)
+                    push_e(cover_max)
+                    push_e(cover_avg)
+                    if cover2_max is not None:
+                        push_e(cover2_max)
+                    if cover2_avg is not None:
+                        push_e(cover2_avg)
+
+                old_any = express_count[st:en] > 0
+                other_count = express_count[st:en] - (ecur > 0).astype(np.int32)
+
+                for ec in elist:
+                    if time.monotonic() > deadline:
+                        timed = True
+                        break
+                    try:
+                        simc, feas = eval_candidate(j, dd, qbest, ec, inv_st, pend_st, other_occ, deadline)
+                    except _Timeout:
+                        timed = True
+                        break
+
+                    new_any = (other_count + (ec > 0).astype(np.int32)) > 0
+
+                    if quota_binding and used_slice is not None and childmax is not None:
+                        quota_ok = (used_slice + new_any.astype(np.int32) + childmax) <= express_days
+                    else:
+                        quota_ok = np.ones(M, dtype=bool)
+
+                    de_fee = (new_any.astype(np.int64) - old_any.astype(np.int64)) * express_fee
+
+                    total = simc + (shared_q + de_fee) * wn
+                    better = feas & quota_ok & (total < best)
+                    if np.any(better):
+                        ebest = np.where(better, ec, ebest)
+                        best = np.where(better, total, best)
+
+            acc = (best < base_cost) & (best < _INF_INT // 2)
+            gain_total = 0
+            changed = False
+
+            if np.any(acc):
+                pos = np.nonzero(acc)[0]
+                idx = st + pos
+
+                qnew = qbest[acc]
+                enew = ebest[acc]
+                qold = qcur[acc]
+                eold = ecur[acc]
+
+                gain = base_cost[acc] - best[acc]
+                gain_total = int(gain.sum(dtype=np.int64))
+
+                q[j, idx] = qnew
+                e[j, idx] = enew
+
+                dq = qnew - qold
+                de_pack = enew - eold
+
+                if pvj != 0:
+                    reg_vol[idx] += dq * pvj
+                    exp_vol[idx] += de_pack * pvj
+
+                if 0 <= sid < S:
+                    sup_packs[sid, idx] += dq
+
+                old_flag = (eold > 0).astype(np.int32)
+                new_flag = (enew > 0).astype(np.int32)
+                express_count[idx] += new_flag - old_flag
+
+                changed = True
+
+            return gain_total, changed, timed
+
+        imp_total = 0
+        changed_any = False
+        timed_any = False
+
+        if mode == "topdown":
+            for dd in range(T):
+                if time.monotonic() > deadline:
+                    timed_any = True
+                    break
+
+                M = 1 << dd
+                st = M - 1
+                en = st + M
+
+                if quota_binding:
+                    if dd == T - 1:
+                        childmax = np.zeros(M, dtype=np.int32)
+                    else:
+                        nst = (1 << (dd + 1)) - 1
+                        childmax = downmax[nst : nst + 2 * M].reshape(M, 2).max(axis=1)
+                    used_slice = used_top
+                else:
+                    childmax = None
+                    used_slice = None
+
+                imp, ch, timed = process_depth(dd, used_slice, childmax)
+                imp_total += imp
+                changed_any |= ch
+
+                if timed:
+                    timed_any = True
+                    break
+
+                if dd < T - 1:
+                    propagate_states_one_level(j, dd, inv_st, pend_st)
+                    if quota_binding:
+                        used_top = np.repeat(
+                            used_top + (express_count[st:en] > 0).astype(np.int32),
+                            2,
+                        )
+        else:
+            for dd in range(T - 1, -1, -1):
+                if time.monotonic() > deadline:
+                    timed_any = True
+                    break
+
+                M = 1 << dd
+                st = M - 1
+                en = st + M
+
+                if quota_binding:
+                    if dd == T - 1:
+                        childmax = np.zeros(M, dtype=np.int32)
+                    else:
+                        nst = (1 << (dd + 1)) - 1
+                        childmax = downmax[nst : nst + 2 * M].reshape(M, 2).max(axis=1)
+                    used_slice = used_all[st:en]
+                else:
+                    childmax = None
+                    used_slice = None
+
+                imp, ch, timed = process_depth(dd, used_slice, childmax)
+                imp_total += imp
+                changed_any |= ch
+
+                if quota_binding:
+                    downmax[st:en] = (express_count[st:en] > 0).astype(np.int32) + childmax
+
+                if timed:
+                    timed_any = True
+                    break
+
+        if changed_any:
+            newpv, _, _, _ = run_item(j, None, None, want_states=False, deadline=None)
+            total_occ += newpv - prevol_old
+
+        return imp_total, changed_any, timed_any
+
+    item_order = sorted(
+        range(N),
+        key=lambda j: (
+            lost_cost[j] * int(dem[j].sum(dtype=np.int64)),
+            Hlist[j] * max(1, pack[j]),
+        ),
+        reverse=True,
+    )
+
+    def run_sweep(order, mode, sweep_deadline):
+        imp_total = 0
+        changed_any = False
+        completed = True
+        total_items = len(order)
+
+        for pos, j in enumerate(order):
+            now = time.monotonic()
+            if now >= sweep_deadline:
+                completed = False
+                break
+
+            rem_items = max(1, total_items - pos)
+            alloc = max(0.0, (sweep_deadline - now) / float(rem_items))
+            item_deadline = min(sweep_deadline, now + max(0.01, alloc * 0.94))
+
+            try:
+                imp, ch, timed = optimize_item(j, mode, item_deadline)
+            except _Timeout:
+                completed = False
+                break
+            except Exception:
+                try:
+                    rebuild_aux_current()
+                except Exception:
+                    pass
+                completed = False
+                break
+
+            imp_total += imp
+            changed_any |= ch
+
+            if timed:
+                completed = False
+
+        return imp_total, changed_any, completed
+
+    def run_coordinate_until(end_time):
+        nonlocal cur_obj
+        nochange = 0
+        sweep_no = 0
+
+        while time.monotonic() < end_time and sweep_no < 60:
+            mode = "bottomup" if (sweep_no % 2 == 0) else "topdown"
+            if sweep_no % 2 == 0:
+                order = item_order
+            else:
+                order = list(reversed(item_order))
+
+            imp, ch, completed = run_sweep(order, mode, end_time)
+            cur_obj -= int(imp)
+
+            if ch:
+                nochange = 0
+            else:
+                nochange += 1
+
+            sweep_no += 1
+
+            if nochange >= 2:
+                break
+            if not completed and time.monotonic() >= end_time:
+                break
+
+    def estimate_exact_mip():
+        if B * N > 16000:
+            return None
+
+        nvars = 0
+        nbin = 0
+
+        for d in range(T):
+            cnt = 1 << d
+            for j in range(N):
+                if Qmax[d][j] > 0:
+                    nvars += cnt
+                    if minimum[j] > 1:
+                        nvars += cnt
+                        nbin += cnt
+                if Emax[d][j] > 0:
+                    nvars += cnt
+
+        need_y = (express_fee != 0) or (0 < express_days < T)
+        if need_y:
+            nvars += B
+            nbin += B
+        if 0 < express_days < T:
+            nvars += B
+
+        for d in range(T):
+            cnt = 1 << d
+            for sid in range(S):
+                msum = 0
+                for j in sup_items[sid]:
+                    msum += Qmax[d][j]
+                if msum <= 0:
+                    continue
+                if sup_fee[sid] != 0:
+                    nvars += cnt
+                    nbin += cnt
+                if sup_rebate[sid] > 0 and 0 < sup_thresh[sid] <= msum:
+                    nvars += 2 * cnt
+                    nbin += cnt
+
+        for j in range(N):
+            H = Hlist[j]
+            M = M_units[j]
+            if H <= 0:
+                continue
+            Dv = dem[j]
+            zero = Dv <= 0
+            mid = (Dv > 0) & (Dv < M)
+            nz = int(np.count_nonzero(zero))
+            nm = int(np.count_nonzero(mid))
+            nvars += nz * H + nm * 2 * H
+            nbin += nm * H
+
+        return nvars, nbin
+
+    def estimate_relaxed_mip():
+        if B * N > 15000:
+            return None
+
+        nvars = 0
+        nbin = 0
+
+        for j in range(N):
+            nvars += B * Hlist[j]
+
+        for d in range(T):
+            cnt = 1 << d
+            for j in range(N):
+                if Qmax[d][j] > 0:
+                    nvars += cnt
+                    if minimum[j] > 1:
+                        nvars += cnt
+                        nbin += cnt
+                if Emax[d][j] > 0:
+                    nvars += cnt
+
+        need_y = (express_fee != 0) or (0 < express_days < T)
+        if need_y:
+            nvars += B
+            nbin += B
+        if 0 < express_days < T:
+            nvars += B
+
+        for d in range(T):
+            cnt = 1 << d
+            for sid in range(S):
+                msum = 0
+                for j in sup_items[sid]:
+                    msum += Qmax[d][j]
+                if msum <= 0:
+                    continue
+                if sup_fee[sid] != 0:
+                    nvars += cnt
+                    nbin += cnt
+                if sup_rebate[sid] > 0 and 0 < sup_thresh[sid] <= msum:
+                    nvars += 2 * cnt
+                    nbin += cnt
+
+        for j in range(N):
+            H = Hlist[j]
+            M = M_units[j]
+            if H <= 0:
+                continue
+            Dv = dem[j]
+            mid = (Dv > 0) & (Dv < M)
+            nm = int(np.count_nonzero(mid))
+            nvars += nm * (H + 1)
+
+        return nvars, nbin
+
+    def add_order_block(mb, build_deadline):
+        qv = [[-1] * N for _ in range(B)]
+        ev = [[-1] * N for _ in range(B)]
+        yv = [-1] * B
+        Uv = [-1] * B
+
+        quota_binding = 0 < express_days < T
+        need_y = (express_fee != 0) or quota_binding
+
+        for b in range(B):
+            if time.monotonic() > build_deadline:
+                raise _Timeout()
+
+            d = (b + 1).bit_length() - 1
+            wn = 1 << (T - d)
+
+            reg_terms = []
+            exp_terms = []
+            elist = []
+
+            for j in range(N):
+                qm = Qmax[d][j]
+                if qm > 0:
+                    qidx = mb.add_var(
+                        0.0,
+                        float(qm),
+                        float(reg_price[j] * wn),
+                        True,
+                    )
+                    qv[b][j] = qidx
+                    reg_terms.append((qidx, float(pack_volume[j])))
+
+                    if minimum[j] > 1:
+                        uidx = mb.add_var(0.0, 1.0, 0.0, True)
+                        mb.add_row([(qidx, 1.0), (uidx, -float(minimum[j]))], 0.0, _BIG)
+                        mb.add_row([(qidx, 1.0), (uidx, -float(qm))], -_BIG, 0.0)
+
+                em = Emax[d][j]
+                if em > 0:
+                    eidx = mb.add_var(
+                        0.0,
+                        float(em),
+                        float(exp_price[j] * wn),
+                        True,
+                    )
+                    ev[b][j] = eidx
+                    exp_terms.append((eidx, float(pack_volume[j])))
+                    elist.append((j, eidx, em))
+
+            if reg_terms:
+                mb.add_row(reg_terms, -_BIG, float(reg_caps[d]))
+            elif reg_caps[d] < 0:
+                mb.infeas = True
+
+            if exp_terms:
+                mb.add_row(exp_terms, -_BIG, float(exp_caps[d]))
+            elif exp_caps[d] < 0:
+                mb.infeas = True
+
+            for sid in range(S):
+                P_terms = []
+                msum = 0
+                for j in sup_items[sid]:
+                    idx = qv[b][j]
+                    if idx >= 0:
+                        P_terms.append((idx, 1.0))
+                        msum += Qmax[d][j]
+
+                if not P_terms or msum <= 0:
+                    continue
+
+                if sup_fee[sid] != 0:
+                    z = mb.add_var(
+                        0.0,
+                        1.0,
+                        float(sup_fee[sid] * wn),
+                        True,
+                    )
+                    mb.add_row(P_terms + [(z, -float(msum))], -_BIG, 0.0)
+                    mb.add_row([(z, 1.0)] + [(v, -1.0) for v, _ in P_terms], -_BIG, 0.0)
+
+                reb = sup_rebate[sid]
+                if reb <= 0:
+                    continue
+
+                th = sup_thresh[sid]
+                if th <= 0:
+                    for v, _ in P_terms:
+                        mb.add_obj(v, -float(reb * wn))
+                elif th <= msum:
+                    rv = mb.add_var(0.0, 1.0, 0.0, True)
+                    wv = mb.add_var(
+                        0.0,
+                        float(msum),
+                        float(-reb * wn),
+                        False,
+                    )
+
+                    mb.add_row(P_terms + [(rv, -float(th))], 0.0, _BIG)
+                    mb.add_row(P_terms + [(rv, -float(msum - th + 1))], -_BIG, float(th - 1))
+                    mb.add_row([(wv, 1.0), (rv, -float(msum))], -_BIG, 0.0)
+                    mb.add_row([(wv, 1.0)] + [(v, -1.0) for v, _ in P_terms], -_BIG, 0.0)
+                    mb.add_row(P_terms + [(wv, -1.0), (rv, float(msum))], -_BIG, float(msum))
+
+            if need_y and elist:
+                y = mb.add_var(
+                    0.0,
+                    1.0,
+                    float(express_fee * wn) if express_fee != 0 else 0.0,
+                    True,
+                )
+                yv[b] = y
+                for _, eidx, em in elist:
+                    mb.add_row([(eidx, 1.0), (y, -float(em))], -_BIG, 0.0)
+                mb.add_row([(y, 1.0)] + [(eidx, -1.0) for _, eidx, _ in elist], -_BIG, 0.0)
+
+            if quota_binding:
+                u = mb.add_var(0.0, float(express_days), 0.0, False)
+                Uv[b] = u
+                terms = [(u, 1.0)]
+                if yv[b] >= 0:
+                    terms.append((yv[b], -1.0))
+                if b > 0:
+                    parent = (b - 1) // 2
+                    if Uv[parent] >= 0:
+                        terms.append((Uv[parent], -1.0))
+                mb.add_row(terms, 0.0, 0.0)
+
+        return qv, ev, yv, Uv
+
+    def decode_plan(qv, ev, vals):
+        qmat = np.zeros((N, B), dtype=np.int64)
+        emat = np.zeros((N, B), dtype=np.int64)
+
+        for b in range(B):
+            d = (b + 1).bit_length() - 1
+            for j in range(N):
+                qi = qv[b][j]
+                if qi >= 0:
+                    x = float(vals[qi])
+                    if not math.isfinite(x):
+                        return None
+                    v = int(round(max(0.0, x)))
+                    qm = Qmax[d][j]
+                    if v > qm:
+                        v = qm
+                    if v > 0 and minimum[j] > 0 and v < minimum[j]:
+                        v = 0
+                    qmat[j, b] = v
+
+                ei = ev[b][j]
+                if ei >= 0:
+                    x = float(vals[ei])
+                    if not math.isfinite(x):
+                        return None
+                    v = int(round(max(0.0, x)))
+                    em = Emax[d][j]
+                    if v > em:
+                        v = em
+                    emat[j, b] = v
+
+        return qmat, emat
+
+    def build_and_solve_strict(build_deadline, solve_budget):
+        if highspy is None or solve_budget <= 0.2:
+            return None
+
+        try:
+            mb = _MB()
+            qv, ev, yv, Uv = add_order_block(mb, build_deadline)
+
+            R_vars = [[[None] * N for _ in range(2)] for _ in range(B)]
+
+            for b in range(B):
+                if time.monotonic() > build_deadline:
+                    raise _Timeout()
+
+                d = (b + 1).bit_length() - 1
+                hnode = b + 1
+                final_day = d == T - 1
+
+                C_by_item = [None] * N
+                cold_terms = []
+                cold_const = 0.0
+
+                for j in range(N):
+                    H = Hlist[j]
+                    P = pack[j]
+
+                    fresh_terms = []
+                    if ev[b][j] >= 0:
+                        fresh_terms.append((ev[b][j], float(P)))
+
+                    if d >= lead[j]:
+                        L = lead[j]
+                        anc = ((hnode >> L) - 1) if L > 0 else b
+                        if anc >= 0 and qv[anc][j] >= 0:
+                            fresh_terms.append((qv[anc][j], float(P)))
+
+                    cexprs = []
+
+                    if b == 0:
+                        cum = 0.0
+                        init_arr = init_lots[j]
+                        for k in range(H):
+                            if k < init_arr.size:
+                                cum += float(int(init_arr[k]))
+                            if k == H - 1:
+                                cexprs.append((list(fresh_terms), cum))
+                            else:
+                                cexprs.append(([], cum))
+                    else:
+                        parent = (b - 1) // 2
+                        out = b - (2 * parent + 1)
+                        pR = R_vars[parent][out][j]
+
+                        for k in range(H):
+                            terms = []
+                            if H > 1:
+                                idx = (k + 1) if k < H - 1 else (H - 1)
+                                v1 = pR[idx]
+                                v0 = pR[0]
+                                if v1 >= 0:
+                                    terms.append((v1, 1.0))
+                                if v0 >= 0:
+                                    terms.append((v0, -1.0))
+                            if k == H - 1:
+                                terms.extend(fresh_terms)
+                            cexprs.append((terms, 0.0))
+
+                    C_by_item[j] = cexprs
+                    cterms, cconst = cexprs[H - 1]
+                    volj = volume[j]
+                    if volj != 0:
+                        cold_const += float(volj) * cconst
+                        for v, c in cterms:
+                            cold_terms.append((v, float(volj) * c))
+
+                mb.add_row(
+                    cold_terms,
+                    -_BIG,
+                    float(cold_cap) - cold_const,
+                )
+
+                w_out = 1 << (T - d - 1)
+
+                for o in (0, 1):
+                    edge = 2 * b + o
+                    outR = [None] * N
+
+                    for j in range(N):
+                        H = Hlist[j]
+                        M = int(M_units[j])
+                        D = int(dem[j, edge])
+                        cexprs = C_by_item[j]
+                        rl = [-1] * H
+
+                        if D <= 0:
+                            for k in range(H):
+                                rv = mb.add_var(0.0, float(max(0, M)), 0.0, False)
+                                rl[k] = rv
+                                Cterms, Cconst = cexprs[k]
+                                row = [(rv, 1.0)]
+                                for v, c in Cterms:
+                                    row.append((v, -c))
+                                mb.add_row(row, Cconst, Cconst)
+
+                        elif D >= M:
+                            rl = [-1] * H
+
+                        else:
+                            zprev = -1
+                            rprev = -1
+
+                            for k in range(H):
+                                Cterms, Cconst = cexprs[k]
+                                rv = mb.add_var(0.0, float(M), 0.0, False)
+                                zf = mb.add_var(0.0, 1.0, 0.0, True)
+                                rl[k] = rv
+
+                                row1 = list(Cterms) + [(zf, -float(D))]
+                                mb.add_row(row1, -Cconst, _BIG)
+
+                                row2 = [(rv, 1.0)]
+                                for v, c in Cterms:
+                                    row2.append((v, -c))
+                                mb.add_row(row2, Cconst - D, _BIG)
+
+                                row3 = [(rv, 1.0), (zf, float(D))]
+                                for v, c in Cterms:
+                                    row3.append((v, -c))
+                                mb.add_row(row3, -_BIG, Cconst)
+
+                                mb.add_row([(rv, 1.0), (zf, -float(M))], -_BIG, 0.0)
+
+                                if zprev >= 0:
+                                    mb.add_row([(zf, 1.0), (zprev, -1.0)], 0.0, _BIG)
+                                if rprev >= 0:
+                                    mb.add_row([(rv, 1.0), (rprev, -1.0)], 0.0, _BIG)
+
+                                zprev = zf
+                                rprev = rv
+
+                        outR[j] = rl
+
+                        lc = lost_cost[j]
+                        hc = hold_cost[j]
+                        ec = expire_cost[j]
+                        tec = ec if final_day else 0
+
+                        Clast_terms, _ = cexprs[H - 1]
+                        if lc != 0:
+                            for v, c in Clast_terms:
+                                mb.add_obj(v, -float(w_out * lc) * c)
+
+                        r0 = rl[0]
+                        rlast = rl[H - 1]
+
+                        if rlast >= 0:
+                            mb.add_obj(rlast, float(w_out * (lc + hc + tec)))
+                        if r0 >= 0:
+                            mb.add_obj(r0, float(w_out * (ec - hc - tec)))
+
+                    R_vars[b][o] = outR
+
+            if mb.infeas:
+                return None
+
+            vals = _solve_highs(
+                mb,
+                min(solve_budget, max(0.0, build_deadline - time.monotonic() + solve_budget)),
+            )
+            if vals is None:
+                return None
+            return decode_plan(qv, ev, vals)
+        except _Timeout:
+            return None
+        except Exception:
+            return None
+
+    def build_and_solve_relaxed(build_deadline, solve_budget):
+        if highspy is None or solve_budget <= 0.2:
+            return None
+
+        try:
+            mb = _MB()
+            qv, ev, yv, Uv = add_order_block(mb, build_deadline)
+
+            I = [[None] * N for _ in range(B)]  # noqa: E741
+
+            for b in range(B):
+                if time.monotonic() > build_deadline:
+                    raise _Timeout()
+                for j in range(N):
+                    H = Hlist[j]
+                    M = float(max(0, M_units[j]))
+                    I[b][j] = [mb.add_var(0.0, M, 0.0, False) for _ in range(H)]
+
+            for b in range(B):
+                if time.monotonic() > build_deadline:
+                    raise _Timeout()
+
+                d = (b + 1).bit_length() - 1
+                hnode = b + 1
+
+                for j in range(N):
+                    H = Hlist[j]
+                    P = pack[j]
+                    Ivars = I[b][j]
+
+                    if b == 0:
+                        arr = init_lots[j]
+                        for r in range(H - 1):
+                            val = float(int(arr[r])) if r < arr.size else 0.0
+                            mb.lb[Ivars[r]] = val
+                            mb.ub[Ivars[r]] = val
+
+                        row = [(Ivars[H - 1], 1.0)]
+                        if ev[b][j] >= 0:
+                            row.append((ev[b][j], -float(P)))
+                        if d >= lead[j]:
+                            L = lead[j]
+                            anc = ((hnode >> L) - 1) if L > 0 else b
+                            if anc >= 0 and qv[anc][j] >= 0:
+                                row.append((qv[anc][j], -float(P)))
+
+                        init_last = float(int(arr[H - 1])) if H - 1 < arr.size else 0.0
+                        mb.add_row(row, init_last, init_last)
+
+                    else:
+                        row = [(Ivars[H - 1], 1.0)]
+                        if ev[b][j] >= 0:
+                            row.append((ev[b][j], -float(P)))
+                        if d >= lead[j]:
+                            L = lead[j]
+                            anc = ((hnode >> L) - 1) if L > 0 else b
+                            if anc >= 0 and qv[anc][j] >= 0:
+                                row.append((qv[anc][j], -float(P)))
+                        mb.add_row(row, 0.0, 0.0)
+
+                cold_terms = []
+                for j in range(N):
+                    volj = volume[j]
+                    if volj != 0:
+                        for rv in I[b][j]:
+                            cold_terms.append((rv, float(volj)))
+                    else:
+                        if M_units[j] >= 0:
+                            mb.add_row([(rv, 1.0) for rv in I[b][j]], -_BIG, float(M_units[j]))
+                mb.add_row(cold_terms, -_BIG, float(cold_cap))
+
+            for b in range(B):
+                if time.monotonic() > build_deadline:
+                    raise _Timeout()
+
+                d = (b + 1).bit_length() - 1
+                final_day = d == T - 1
+                w_edge = 1 << (T - 1 - d)
+
+                for o in (0, 1):
+                    edge = 2 * b + o
+                    child = edge + 1 if not final_day else -1
+
+                    for j in range(N):
+                        H = Hlist[j]
+                        M = int(M_units[j])
+                        D = int(dem[j, edge])
+                        Ivars = I[b][j]
+
+                        hc = hold_cost[j]
+                        ec = expire_cost[j]
+                        lc = lost_cost[j]
+                        tec = ec if final_day else 0
+
+                        if D <= 0:
+                            for r in range(H):
+                                coeff = ec if r == 0 else (hc + tec)
+                                if coeff != 0:
+                                    mb.add_obj(Ivars[r], float(w_edge * coeff))
+
+                            if child >= 0:
+                                for k in range(H - 1):
+                                    mb.add_row(
+                                        [
+                                            (I[child][j][k], 1.0),
+                                            (Ivars[k + 1], -1.0),
+                                        ],
+                                        0.0,
+                                        0.0,
+                                    )
+
+                        elif D >= M:
+                            if lc != 0:
+                                coef = -float(w_edge * lc)
+                                for r in range(H):
+                                    mb.add_obj(Ivars[r], coef)
+
+                            if child >= 0:
+                                for k in range(H - 1):
+                                    cv = I[child][j][k]
+                                    if mb.lb[cv] > 0.0:
+                                        mb.lb[cv] = 0.0
+                                    mb.ub[cv] = 0.0
+
+                        else:
+                            svars = []
+                            max_s = float(min(D, max(0, M)))
+                            for r in range(H):
+                                sv = mb.add_var(0.0, max_s, 0.0, False)
+                                svars.append(sv)
+                                mb.add_row([(sv, 1.0), (Ivars[r], -1.0)], -_BIG, 0.0)
+
+                            lostv = mb.add_var(
+                                0.0,
+                                float(D),
+                                float(w_edge * lc),
+                                False,
+                            )
+
+                            row = [(sv, 1.0) for sv in svars] + [(lostv, 1.0)]
+                            mb.add_row(row, float(D), float(D))
+
+                            for r in range(H):
+                                coeff = ec if r == 0 else (hc + tec)
+                                if coeff != 0:
+                                    mb.add_obj(Ivars[r], float(w_edge * coeff))
+                                    mb.add_obj(svars[r], -float(w_edge * coeff))
+
+                            if child >= 0:
+                                for k in range(H - 1):
+                                    mb.add_row(
+                                        [
+                                            (I[child][j][k], 1.0),
+                                            (Ivars[k + 1], -1.0),
+                                            (svars[k + 1], 1.0),
+                                        ],
+                                        0.0,
+                                        0.0,
+                                    )
+
+            if mb.infeas:
+                return None
+
+            vals = _solve_highs(
+                mb,
+                min(solve_budget, max(0.0, build_deadline - time.monotonic() + solve_budget)),
+            )
+            if vals is None:
+                return None
+            return decode_plan(qv, ev, vals)
+        except _Timeout:
+            return None
+        except Exception:
+            return None
+
+    est_exact = estimate_exact_mip()
+    est_relax = estimate_relaxed_mip()
+
+    max_exact_bins = 6000 if tl >= 60 else (3500 if tl >= 30 else 2500)
+    max_exact_vars = 100000 if tl >= 60 else (75000 if tl >= 30 else 65000)
+
+    can_exact = (
+        highspy is not None and est_exact is not None and est_exact[1] <= max_exact_bins and est_exact[0] <= max_exact_vars
+    )
+
+    can_relax = highspy is not None and est_relax is not None and est_relax[0] <= 320000 and B * N <= 15000
+
+    has_model = can_exact or can_relax
+
+    if has_model and time.monotonic() < decision_deadline:
+        quick_end = min(decision_deadline, time.monotonic() + max(0.25, 0.12 * (decision_deadline - time.monotonic())))
+        run_coordinate_until(quick_end)
+        try:
+            obj_tmp, feas_tmp = evaluate_plan(q, e, do_check=False)
+            if feas_tmp:
+                cur_obj = obj_tmp
+        except Exception:
+            pass
+
+    mip_result = None
+    if has_model and time.monotonic() < decision_deadline:
+        now = time.monotonic()
+        remain = decision_deadline - now
+        if remain > 0.8:
+            mip_cap = max(0.5, remain * 0.44)
+            mip_end = min(decision_deadline, now + mip_cap)
+            build_end = min(mip_end, now + max(0.35, mip_cap * 0.30))
+
+            if can_exact:
+                mip_result = build_and_solve_strict(
+                    build_end,
+                    max(0.2, mip_end - time.monotonic()),
+                )
+
+            if mip_result is None and can_relax and time.monotonic() < mip_end - 0.3:
+                build_end2 = min(mip_end, time.monotonic() + max(0.30, (mip_end - time.monotonic()) * 0.35))
+                mip_result = build_and_solve_relaxed(
+                    build_end2,
+                    max(0.2, mip_end - time.monotonic()),
+                )
+
+    if mip_result is not None and time.monotonic() < decision_deadline:
+        cand_q, cand_e = mip_result
+        repair_deadline = min(decision_deadline, time.monotonic() + max(0.25, 0.08 * (decision_deadline - time.monotonic())))
+        repaired = repair_plan(cand_q, cand_e, repair_deadline)
+        if repaired is not None:
+            rq, re = repaired
+            try:
+                cand_obj, cand_feas = evaluate_plan(rq, re, do_check=True, deadline=repair_deadline + 0.25)
+            except Exception:
+                cand_obj, cand_feas = None, False
+
+            if cand_feas and cand_obj is not None and cand_obj < cur_obj:
+                q = rq
+                e = re
+                cur_obj = int(cand_obj)
+                try:
+                    rebuild_aux_current()
+                except Exception:
+                    pass
+
+    if time.monotonic() < decision_deadline:
+        run_coordinate_until(decision_deadline)
+
+    final_obj = None
+    final_feas = False
+    try:
+        final_obj, final_feas = evaluate_plan(q, e, do_check=True, deadline=None)
+    except Exception:
+        final_obj, final_feas = None, False
+
+    if not final_feas:
+        q.fill(0)
+        e.fill(0)
+        try:
+            final_obj, final_feas = evaluate_plan(q, e, do_check=True, deadline=None)
+        except Exception:
+            final_obj, final_feas = None, False
+
+    if final_obj is None:
+        final_obj = 0
+
+    regular_out = q.T.tolist()
+    express_out = e.T.tolist()
 
     return {
-        "regular": best_reg,
-        "express": best_exp,
-        "objective_value": int(final_cost),
+        "regular": regular_out,
+        "express": express_out,
+        "objective_value": int(final_obj),
     }
 
 
@@ -582,7 +2245,7 @@ if __name__ == "__main__":
     import json
 
     def _plain(value):
-        if hasattr(value, "tolist"):
+        if hasattr(value, "tolist"):  # numpy arrays and scalars
             return value.tolist()
         raise TypeError(f"{type(value).__name__} is not JSON serializable: return dicts, lists, str, int and float")
 

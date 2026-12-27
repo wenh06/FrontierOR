@@ -1,617 +1,719 @@
-"""Solver for the Orienteering Problem (OP) — Fischetti, Salazar Gonzalez & Toth (1998).
+"""Solver for the Orienteering Problem (OP) — Fischetti, Salazar-Gonzalez & Toth (1998).
 
 Strategy:
-1. Exact Branch-and-Cut MIP via HiGHS (iterative GSEC subtour elimination) for small instances (n <= 65).
-2. High-speed Iterated Local Search (ILS) with multi-start ratio construction, 2-opt, Or-opt,
-   greedy insertion, 1-1 swap/replace, 1-2 drop-add, and segment-removal perturbation for medium/large n.
+1. Fast multi-start prize-to-distance constructive heuristic + 2-opt/insert/swap VND to secure a
+   strong anytime feasible simple cycle in <1.5s on any instance scale.
+2. Adaptive sparse-graph undirected HiGHS Branch-and-Cut (Fischetti-Salazar-Toth formulation):
+   - Full reachable graph for N <= 120; adaptive k-NN + prize-weighted + incumbent-edge sparse
+     graph for larger N.
+   - Iterative Generalized Subtour Elimination Cuts (GSEC cut-set inequalities x(delta(S)) >= 2 y_k)
+     with anytime depot-component extraction + greedy re-insertion at every iteration.
+   - Optional wider-graph verification pass when the first sparse MIP solves quickly.
+3. Final full-matrix 2-opt + relocate + insert + 1-1 swap + 2-1 swap VND polish with exact
+   checker-consistent objective recomputation.
 """
 
 from __future__ import annotations
 
-import random
 import time
-from collections import deque
 
 import highspy
 import numpy as np
-from scipy.sparse import csc_matrix
+
+INF = 10**12
 
 
-def _parse_instance(instance: dict) -> tuple[int, int, int, list[int], list[list[int]]]:
-    n = int(instance["n"])
-    depot = int(instance["depot"])
-    t0 = int(instance["t0"])
-    prizes = [0] * (n + 1)
-    for k, v in instance["prizes"].items():
-        prizes[int(k)] = int(v)
-    prizes[depot] = 0
+def _parse_instance(instance: dict) -> tuple[int, int, int, np.ndarray, np.ndarray, list[int]]:
+    n_decl = int(instance.get("n", 0))
+    depot_raw = int(instance.get("depot", 1))
+    t0_budget = int(round(float(instance.get("t0", 0))))
 
-    # Parse "(i,j)" edge keys quickly
-    dist = [[0] * (n + 1) for _ in range(n + 1)]
-    for key, val in instance["travel_times"].items():
-        s = key.strip()
-        if s[0] == "(":
-            s = s[1:-1]
-        a_str, b_str = s.split(",")
-        i, j = int(a_str), int(b_str)
-        c = int(val)
-        dist[i][j] = c
-        dist[j][i] = c
-    return n, depot, t0, prizes, dist
+    prizes_raw = instance.get("prizes") or {}
+    travel_raw = instance.get("travel_times") or {}
 
+    raw_prize: dict[int, int] = {}
+    for k, v in prizes_raw.items():
+        try:
+            raw_prize[int(k)] = int(round(float(v)))
+        except (TypeError, ValueError):
+            continue
 
-def _tour_length(tour: list[int], dist: list[list[int]]) -> int:
-    total = 0
-    m = len(tour)
-    for idx in range(m):
-        total += dist[tour[idx]][tour[(idx + 1) % m]]
-    return total
+    all_seen = list(raw_prize.keys()) + [depot_raw]
+    if n_decl > 0 and all(1 <= x <= n_decl for x in all_seen):
+        base_mode: int | None = 1
+        n_nodes = n_decl
+        raw_of = [i + 1 for i in range(n_nodes)]
+        depot = depot_raw - 1
+        idx_map: dict[int, int] = {}
+    elif n_decl > 0 and all(0 <= x < n_decl for x in all_seen):
+        base_mode = 0
+        n_nodes = n_decl
+        raw_of = list(range(n_nodes))
+        depot = depot_raw
+        idx_map = {}
+    else:
+        raw_nodes = sorted(set(all_seen))
+        idx_map = {v: i for i, v in enumerate(raw_nodes)}
+        base_mode = None
+        n_nodes = len(raw_nodes)
+        raw_of = raw_nodes
+        depot = idx_map.get(depot_raw, 0)
 
+    if depot < 0 or depot >= max(1, n_nodes):
+        depot = 0
 
-def _two_opt(tour: list[int], dist: list[list[int]], cur_len: int) -> int:
-    """In-place 2-opt preserving tour[0] == depot."""
-    m = len(tour)
-    if m <= 3:
-        return cur_len
-    improved = True
-    while improved:
-        improved = False
-        for i in range(m - 2):
-            a = tour[i]
-            b = tour[i + 1]
-            dab = dist[a][b]
-            da = dist[a]
-            db = dist[b]
-            for j in range(i + 2, m):
-                c = tour[j]
-                d = tour[j + 1] if j + 1 < m else tour[0]
-                if i == 0 and j == m - 1:
-                    continue
-                delta = da[c] + db[d] - dab - dist[c][d]
-                if delta < 0:
-                    tour[i + 1 : j + 1] = reversed(tour[i + 1 : j + 1])
-                    cur_len += delta
-                    improved = True
-                    b = tour[i + 1]
-                    dab = dist[a][b]
-                    db = dist[b]
-    return cur_len
+    prize = np.zeros(n_nodes, dtype=np.int64)
+    for rk, pv in raw_prize.items():
+        idx = (rk - base_mode) if base_mode is not None else idx_map.get(rk)
+        if idx is not None and 0 <= idx < n_nodes:
+            prize[idx] = pv
 
-
-def _or_opt(tour: list[int], dist: list[list[int]], cur_len: int) -> int:
-    """In-place 1-node and 2-node relocation preserving tour[0] == depot."""
-    m = len(tour)
-    if m <= 4:
-        return cur_len
-    improved = True
-    while improved:
-        improved = False
-        for seg_len in (1, 2):
-            m = len(tour)
-            if m <= seg_len + 2:
+    dist = np.full((n_nodes, n_nodes), INF, dtype=np.int64)
+    np.fill_diagonal(dist, 0)
+    for key, val in travel_raw.items():
+        if isinstance(key, str):
+            parts = key.strip("()[]{} ").split(",")
+            if len(parts) < 2:
                 continue
-            i = 1
-            while i <= m - seg_len:
-                prev_i = tour[i - 1]
-                first = tour[i]
-                last = tour[i + seg_len - 1]
-                next_i = tour[i + seg_len] if i + seg_len < m else tour[0]
-                rem_gain = dist[prev_i][first] + dist[last][next_i] - dist[prev_i][next_i]
-                best_delta = 0
-                best_pos = -1
-                dfirst = dist[first]
-                dlast = dist[last]
-                for pos in range(m):
-                    if i - 1 <= pos <= i + seg_len - 1:
-                        continue
-                    u = tour[pos]
-                    v = tour[pos + 1] if pos + 1 < m else tour[0]
-                    ins_cost = dfirst[u] + dlast[v] - dist[u][v]
-                    delta = ins_cost - rem_gain
-                    if delta < best_delta:
-                        best_delta = delta
-                        best_pos = pos
-                if best_pos != -1:
-                    seg = tour[i : i + seg_len]
-                    del tour[i : i + seg_len]
-                    if best_pos > i:
-                        best_pos -= seg_len
-                    tour[best_pos + 1 : best_pos + 1] = seg
-                    cur_len += best_delta
+            try:
+                a = int(parts[0].strip())
+                b = int(parts[1].strip())
+            except ValueError:
+                continue
+        elif isinstance(key, (tuple, list)) and len(key) >= 2:
+            a, b = int(key[0]), int(key[1])
+        else:
+            continue
+
+        ia = (a - base_mode) if base_mode is not None else idx_map.get(a)
+        ib = (b - base_mode) if base_mode is not None else idx_map.get(b)
+        if ia is None or ib is None or ia == ib or not (0 <= ia < n_nodes and 0 <= ib < n_nodes):
+            continue
+        dv = max(0, int(round(float(val))))
+        if dv < dist[ia, ib]:
+            dist[ia, ib] = dv
+            dist[ib, ia] = dv
+
+    return n_nodes, depot, t0_budget, prize, dist, raw_of
+
+
+def _tour_stats(route: list[int], depot: int, prize: np.ndarray, dist: np.ndarray) -> tuple[int, int]:
+    if not route:
+        return int(prize[depot]), 0
+    total_d = int(dist[depot, route[0]]) + int(dist[route[-1], depot])
+    total_p = int(prize[depot]) + int(prize[route[0]])
+    for i in range(1, len(route)):
+        total_d += int(dist[route[i - 1], route[i]])
+        total_p += int(prize[route[i]])
+    return total_p, total_d
+
+
+def _is_valid_route(route: list[int], depot: int, t0_budget: int, dist: np.ndarray) -> bool:
+    if len(route) < 2 or len(set(route)) != len(route):
+        return False
+    if depot in route:
+        return False
+    total_d = int(dist[depot, route[0]]) + int(dist[route[-1], depot])
+    if dist[depot, route[0]] >= INF // 4 or dist[route[-1], depot] >= INF // 4:
+        return False
+    for i in range(1, len(route)):
+        w = int(dist[route[i - 1], route[i]])
+        if w >= INF // 4:
+            return False
+        total_d += w
+    return total_d <= t0_budget
+
+
+def _two_opt(route: list[int], depot: int, dist: np.ndarray, deadline: float) -> tuple[list[int], int]:
+    k = len(route)
+    if k < 2:
+        return route, _tour_stats(route, depot, np.zeros(dist.shape[0], dtype=np.int64), dist)[1]
+    r = list(route)
+    cur_d = int(dist[depot, r[0]]) + int(dist[r[-1], depot])
+    for i in range(1, k):
+        cur_d += int(dist[r[i - 1], r[i]])
+    improved = True
+    while improved and time.monotonic() < deadline:
+        improved = False
+        for i in range(k - 1):
+            a = depot if i == 0 else r[i - 1]
+            b = r[i]
+            dab = int(dist[a, b])
+            for j in range(i + 1, k):
+                c = r[j]
+                e = depot if j == k - 1 else r[j + 1]
+                gain = (dab + int(dist[c, e])) - (int(dist[a, c]) + int(dist[b, e]))
+                if gain > 0:
+                    r[i : j + 1] = reversed(r[i : j + 1])
+                    cur_d -= gain
                     improved = True
-                    break
-                i += 1
-    return cur_len
+                    b = r[i]
+                    dab = int(dist[a, b])
+            if time.monotonic() >= deadline:
+                break
+    return r, cur_d
 
 
 def _greedy_insert(
-    tour: list[int],
-    in_tour: list[bool],
+    route: list[int],
     candidates: list[int],
-    prizes: list[int],
-    dist: list[list[int]],
-    t0: int,
-    cur_len: int,
-    cur_prize: int,
-    power: float = 1.0,
-    rng: random.Random | None = None,
-    noise: float = 0.0,
-) -> tuple[int, int]:
-    """Repeatedly insert best unvisited node maximizing p^power / (delta + 0.5)."""
-    while True:
-        best_score = -1.0
-        best_v = -1
-        best_pos = -1
-        best_delta = 0
-        m = len(tour)
-        slack = t0 - cur_len
-        if slack < 0:
-            break
-        # Pre-extract edge lengths for fast scan
-        edge_costs = [dist[tour[i]][tour[(i + 1) % m]] for i in range(m)]
-
-        for v in candidates:
-            if in_tour[v]:
-                continue
-            pv = prizes[v]
-            if pv <= 0 and m >= 3:
-                continue
-            dv = dist[v]
-            min_d = slack + 1
-            bpos = -1
-            for i in range(m):
-                u = tour[i]
-                w = tour[i + 1] if i + 1 < m else tour[0]
-                delta = dv[u] + dv[w] - edge_costs[i]
-                if delta < min_d:
-                    min_d = delta
-                    bpos = i
-            if bpos != -1:
-                sc = (pv**power) / (max(min_d, 0) + 0.5)
-                if noise > 0.0 and rng is not None:
-                    sc *= 1.0 + rng.uniform(-noise, noise)
-                if sc > best_score:
-                    best_score = sc
-                    best_v = v
-                    best_pos = bpos
-                    best_delta = min_d
-        if best_v == -1:
-            break
-        tour.insert(best_pos + 1, best_v)
-        in_tour[best_v] = True
-        cur_len += best_delta
-        cur_prize += prizes[best_v]
-    return cur_len, cur_prize
-
-
-def _replace_one_for_one(
-    tour: list[int],
-    in_tour: list[bool],
-    candidates: list[int],
-    prizes: list[int],
-    dist: list[list[int]],
-    t0: int,
-    cur_len: int,
-    cur_prize: int,
-) -> tuple[int, int, bool]:
-    """Try replacing one visited non-depot node with one unvisited node for higher prize or shorter length."""
-    improved_any = False
-    m = len(tour)
-    if m <= 3:
-        return cur_len, cur_prize, False
-    for idx in range(1, m):
-        u = tour[idx]
-        pu = prizes[u]
-        prev_u = tour[idx - 1]
-        next_u = tour[idx + 1] if idx + 1 < m else tour[0]
-        base_rem = cur_len - dist[prev_u][u] - dist[u][next_u] + dist[prev_u][next_u]
-        # Try placing candidate v in the same slot (fast O(1))
-        best_v = -1
-        best_dp = 0
-        best_new_len = cur_len
-        for v in candidates:
-            if in_tour[v]:
-                continue
-            pv = prizes[v]
-            if pv < pu:
-                continue
-            new_len = base_rem - dist[prev_u][next_u] + dist[prev_u][v] + dist[v][next_u]
-            if new_len <= t0:
-                dp = pv - pu
-                if dp > best_dp or (dp == best_dp and new_len < best_new_len):
-                    best_dp = dp
-                    best_new_len = new_len
-                    best_v = v
-        if best_v != -1 and (best_dp > 0 or best_new_len < cur_len):
-            in_tour[u] = False
-            in_tour[best_v] = True
-            tour[idx] = best_v
-            cur_len = best_new_len
-            cur_prize += best_dp
-            improved_any = True
-    return cur_len, cur_prize, improved_any
-
-
-def _drop_one_add_best(
-    tour: list[int],
-    in_tour: list[bool],
-    candidates: list[int],
-    prizes: list[int],
-    dist: list[list[int]],
-    t0: int,
-    cur_len: int,
-    cur_prize: int,
-) -> tuple[int, int, bool]:
-    """Drop the lowest prize-per-saving node and try inserting better node(s) anywhere in the tour."""
-    m = len(tour)
-    if m <= 3:
-        return cur_len, cur_prize, False
-    # Rank tour nodes by low prize / large removal saving
-    node_scores = []
-    for idx in range(1, m):
-        u = tour[idx]
-        prev_u = tour[idx - 1]
-        next_u = tour[idx + 1] if idx + 1 < m else tour[0]
-        saving = dist[prev_u][u] + dist[u][next_u] - dist[prev_u][next_u]
-        node_scores.append((prizes[u] / (max(saving, 0) + 0.5), idx))
-    node_scores.sort()
-
-    for _, idx in node_scores[: min(15, len(node_scores))]:
-        u = tour[idx]
-        pu = prizes[u]
-        prev_u = tour[idx - 1]
-        next_u = tour[idx + 1] if idx + 1 < m else tour[0]
-        new_len = cur_len - dist[prev_u][u] - dist[u][next_u] + dist[prev_u][next_u]
-        if new_len > t0:
-            continue
-        trial_tour = tour[:idx] + tour[idx + 1 :]
-        trial_in = list(in_tour)
-        trial_in[u] = False
-        trial_len, trial_prize = _greedy_insert(trial_tour, trial_in, candidates, prizes, dist, t0, new_len, cur_prize - pu)
-        if len(trial_tour) >= 3 and (trial_prize > cur_prize or (trial_prize == cur_prize and trial_len < cur_len)):
-            tour[:] = trial_tour
-            in_tour[:] = trial_in
-            return trial_len, trial_prize, True
-    return cur_len, cur_prize, False
-
-
-def _local_search(
-    tour: list[int],
-    in_tour: list[bool],
-    candidates: list[int],
-    prizes: list[int],
-    dist: list[list[int]],
-    t0: int,
-    cur_len: int,
-    cur_prize: int,
+    depot: int,
+    t0_budget: int,
+    prize: np.ndarray,
+    dist: np.ndarray,
     deadline: float,
-) -> tuple[int, int]:
-    for _ in range(25):
+    alpha: float = 1.0,
+) -> tuple[list[int], int, int]:
+    r = list(route)
+    in_r = set(r)
+    in_r.add(depot)
+    cur_p, cur_d = _tour_stats(r, depot, prize, dist)
+    rem_cands: list[int] = []
+    seen_cands = set(in_r)
+    for v in candidates:
+        if v not in seen_cands and prize[v] >= 0:
+            seen_cands.add(v)
+            rem_cands.append(v)
+
+    # Seed a valid 2-node triangle first if route has < 2 nodes.
+    if len(r) < 2:
+        best_pair: tuple[int, int] | None = None
+        best_val = (-1, -1)
+        top = sorted(rem_cands, key=lambda v: int(prize[v]), reverse=True)[:80]
+        for idx_i, u in enumerate(top):
+            du = int(dist[depot, u])
+            if du >= t0_budget:
+                continue
+            for v in top[idx_i + 1 :]:
+                c = du + int(dist[u, v]) + int(dist[v, depot])
+                if c <= t0_budget:
+                    score = (int(prize[u]) + int(prize[v]), -c)
+                    if score > best_val:
+                        best_val = score
+                        best_pair = (u, v)
+        if best_pair is not None:
+            r = [best_pair[0], best_pair[1]]
+            in_r.update(r)
+            cur_p, cur_d = _tour_stats(r, depot, prize, dist)
+            rem_cands = [v for v in rem_cands if v not in in_r]
+
+    if len(r) < 2:
+        return r, cur_p, cur_d
+
+    # Vectorized greedy insertion by prize / (delta + 0.15)^alpha.
+    while rem_cands and time.monotonic() < deadline:
+        slack = t0_budget - cur_d
+        k = len(r)
+        prev_nodes = np.empty(k + 1, dtype=np.int64)
+        next_nodes = np.empty(k + 1, dtype=np.int64)
+        prev_nodes[0] = depot
+        prev_nodes[1:] = r
+        next_nodes[:k] = r
+        next_nodes[k] = depot
+        edge_len = dist[prev_nodes, next_nodes]
+
+        cand_arr = np.asarray(rem_cands, dtype=np.int64)
+        deltas = dist[prev_nodes[:, None], cand_arr[None, :]] + dist[cand_arr[None, :], next_nodes[:, None]] - edge_len[:, None]
+        best_pos = np.argmin(deltas, axis=0)
+        best_del = deltas[best_pos, np.arange(len(cand_arr))]
+
+        feas = np.nonzero(best_del <= slack)[0]
+        if len(feas) == 0:
+            break
+
+        p_f = prize[cand_arr[feas]].astype(np.float64)
+        d_f = best_del[feas].astype(np.float64)
+        scores = p_f / np.power(np.maximum(d_f, 0.0) + 0.15, alpha)
+        pick_local = int(np.argmax(scores))
+        ci = int(feas[pick_local])
+        v = int(cand_arr[ci])
+        pos = int(best_pos[ci])
+        dv = int(best_del[ci])
+        if prize[v] <= 0 and dv > 0:
+            break
+        r.insert(pos, v)
+        cur_d += dv
+        cur_p += int(prize[v])
+        in_r.add(v)
+        rem_cands.pop(ci)
+
+    return r, cur_p, cur_d
+
+
+def _vnd_polish(
+    route: list[int],
+    reachable: list[int],
+    depot: int,
+    t0_budget: int,
+    prize: np.ndarray,
+    dist: np.ndarray,
+    deadline: float,
+) -> tuple[list[int], int, int]:
+    if len(route) < 2:
+        p, d = _tour_stats(route, depot, prize, dist)
+        return route, p, d
+
+    r, cur_d = _two_opt(route, depot, dist, min(deadline, time.monotonic() + 1.5))
+    cur_p = int(prize[depot]) + sum(int(prize[v]) for v in r)
+
+    for _round in range(6):
         if time.monotonic() >= deadline:
             break
-        old_p, old_l = cur_prize, cur_len
-        cur_len = _two_opt(tour, dist, cur_len)
-        cur_len = _or_opt(tour, dist, cur_len)
-        cur_len, cur_prize = _greedy_insert(tour, in_tour, candidates, prizes, dist, t0, cur_len, cur_prize)
-        cur_len, cur_prize, rep = _replace_one_for_one(tour, in_tour, candidates, prizes, dist, t0, cur_len, cur_prize)
-        if rep:
-            cur_len = _two_opt(tour, dist, cur_len)
-            cur_len, cur_prize = _greedy_insert(tour, in_tour, candidates, prizes, dist, t0, cur_len, cur_prize)
-        if cur_prize == old_p and cur_len == old_l:
-            cur_len, cur_prize, swapped = _drop_one_add_best(tour, in_tour, candidates, prizes, dist, t0, cur_len, cur_prize)
-            if not swapped:
-                break
-    return cur_len, cur_prize
+        old_p, old_d = cur_p, cur_d
+
+        # 1. Greedy insert any unvisited nodes that now fit after 2-opt tightening.
+        r, cur_p, cur_d = _greedy_insert(r, reachable, depot, t0_budget, prize, dist, deadline, alpha=1.0)
+        r, cur_d = _two_opt(r, depot, dist, min(deadline, time.monotonic() + 0.8))
+
+        # 2. Best 1-1 swap (replace one tour node with an unvisited higher-prize node).
+        in_r = set(r)
+        unvisited = [v for v in reachable if v not in in_r and prize[v] > 0]
+        if unvisited and time.monotonic() < deadline:
+            unvisited.sort(key=lambda v: int(prize[v]), reverse=True)
+            unv_arr = np.asarray(unvisited[: min(len(unvisited), 250)], dtype=np.int64)
+            unv_p = prize[unv_arr]
+            swapped = True
+            while swapped and time.monotonic() < deadline:
+                swapped = False
+                k = len(r)
+                slack = t0_budget - cur_d
+                for i in range(k):
+                    u = r[i]
+                    pu = int(prize[u])
+                    prev_n = depot if i == 0 else r[i - 1]
+                    next_n = depot if i == k - 1 else r[i + 1]
+                    old_e = int(dist[prev_n, u]) + int(dist[u, next_n])
+                    new_e = dist[prev_n, unv_arr] + dist[unv_arr, next_n]
+                    delta_d = new_e - old_e
+                    delta_p = unv_p - pu
+                    ok = (delta_d <= slack) & ((delta_p > 0) | ((delta_p == 0) & (delta_d < 0)))
+                    idxs = np.nonzero(ok)[0]
+                    if len(idxs) > 0:
+                        # Prefer max prize gain, tie-break by smallest distance delta.
+                        order_s = np.lexsort((delta_d[idxs], -delta_p[idxs]))
+                        bi = int(idxs[order_s[0]])
+                        v_new = int(unv_arr[bi])
+                        r[i] = v_new
+                        cur_d += int(delta_d[bi])
+                        cur_p += int(delta_p[bi])
+                        unv_arr[bi] = u
+                        unv_p[bi] = pu
+                        swapped = True
+                        break
+
+        # 3. 1-relocate (move a tour node to a shorter position to free budget for more inserts).
+        if time.monotonic() < deadline:
+            k = len(r)
+            moved = True
+            while moved and time.monotonic() < deadline:
+                moved = False
+                for i in range(k):
+                    u = r[i]
+                    p_i = depot if i == 0 else r[i - 1]
+                    n_i = depot if i == k - 1 else r[i + 1]
+                    rem_gain = int(dist[p_i, u]) + int(dist[u, n_i]) - int(dist[p_i, n_i])
+                    if rem_gain <= 0:
+                        continue
+                    best_j = -1
+                    best_net = 0
+                    for j in range(k + 1):
+                        if j == i or j == i + 1:
+                            continue
+                        a = depot if j == 0 else r[j - 1]
+                        b = depot if j == k else r[j]
+                        ins_cost = int(dist[a, u]) + int(dist[u, b]) - int(dist[a, b])
+                        net = rem_gain - ins_cost
+                        if net > best_net:
+                            best_net = net
+                            best_j = j
+                    if best_j >= 0:
+                        r.pop(i)
+                        ins_pos = best_j - 1 if best_j > i else best_j
+                        r.insert(ins_pos, u)
+                        cur_d -= best_net
+                        moved = True
+                        break
+
+        if cur_p == old_p and cur_d == old_d:
+            break
+
+    return r, cur_p, cur_d
 
 
-def _initial_three_cycle(
+def _extract_cycles(sel_edges: list[tuple[int, int]], depot: int) -> tuple[list[int], list[list[int]]]:
+    adj: dict[int, list[int]] = {}
+    for u, v in sel_edges:
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+
+    seen: set[int] = set()
+    depot_route: list[int] = []
+    subtours: list[list[int]] = []
+
+    for start in adj:
+        if start in seen:
+            continue
+        comp: list[int] = []
+        stack = [start]
+        seen.add(start)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in adj[cur]:
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        if depot in comp:
+            # Walk the simple cycle starting at depot.
+            order: list[int] = []
+            prev = -1
+            cur = depot
+            while True:
+                nbs = adj.get(cur, [])
+                nxt = -1
+                for nb in nbs:
+                    if nb != prev:
+                        nxt = nb
+                        break
+                if nxt < 0 or nxt == depot or len(order) > len(comp):
+                    break
+                order.append(nxt)
+                prev, cur = cur, nxt
+            depot_route = order
+        else:
+            subtours.append(comp)
+    return depot_route, subtours
+
+
+def _build_sparse_edges(
+    reachable_all: list[int],
     depot: int,
-    candidates: list[int],
-    prizes: list[int],
-    dist: list[list[int]],
-    t0: int,
-    rng: random.Random,
-    randomize: bool,
-) -> tuple[list[int], int, int] | None:
-    d0 = dist[depot]
-    # Try top candidates by prize / distance
-    ranked = sorted(candidates, key=lambda v: prizes[v] / (d0[v] + 0.5), reverse=True)
-    pool = ranked[: min(len(ranked), 40)]
-    best = None
-    best_sc = -1.0
-    for i_idx in range(len(pool)):
-        u = pool[i_idx]
-        du = dist[u]
-        for j_idx in range(i_idx + 1, len(pool)):
-            v = pool[j_idx]
-            clen = d0[u] + du[v] + d0[v]
-            if clen <= t0:
-                sc = (prizes[u] + prizes[v]) / (clen + 0.5)
-                if randomize:
-                    sc *= rng.uniform(0.7, 1.3)
-                if sc > best_sc:
-                    best_sc = sc
-                    best = ([depot, u, v], clen, prizes[u] + prizes[v])
-    if best is not None:
-        return best
-    # Fallback: any feasible 3-node cycle
-    for i_idx in range(len(candidates)):
-        u = candidates[i_idx]
-        for j_idx in range(i_idx + 1, len(candidates)):
-            v = candidates[j_idx]
-            clen = d0[u] + dist[u][v] + d0[v]
-            if clen <= t0:
-                return [depot, u, v], clen, prizes[u] + prizes[v]
-    return None
+    t0_budget: int,
+    prize: np.ndarray,
+    dist: np.ndarray,
+    incumbent: list[int],
+    k_nn: int,
+) -> list[tuple[int, int]]:
+    m_nodes = len(reachable_all)
+    edge_set: set[tuple[int, int]] = set()
+
+    # Always include all edges of the current incumbent tour so the MIP is never worse than incumbent.
+    if len(incumbent) >= 2:
+        full_inc = [depot] + incumbent + [depot]
+        for idx in range(len(full_inc) - 1):
+            u, v = full_inc[idx], full_inc[idx + 1]
+            edge_set.add((u, v) if u < v else (v, u))
+
+    if m_nodes <= 125:
+        for idx_i, u in enumerate(reachable_all):
+            du = int(dist[depot, u])
+            for v in reachable_all[idx_i + 1 :]:
+                w = int(dist[u, v])
+                if w < INF // 4 and du + w + int(dist[v, depot]) <= t0_budget:
+                    edge_set.add((u, v) if u < v else (v, u))
+        return sorted(edge_set)
+
+    # Sparse k-NN + prize-weighted neighbors on the reachable subgraph.
+    sub_arr = np.asarray(reachable_all, dtype=np.int64)
+    sub_d = dist[np.ix_(sub_arr, sub_arr)]
+    sub_p = prize[sub_arr].astype(np.float64)
+    d_depot = dist[depot, sub_arr]
+
+    k_eff = min(m_nodes - 1, k_nn)
+    cap_per_node = min(m_nodes - 1, k_eff + 15)
+    for local_i, u in enumerate(reachable_all):
+        row = sub_d[local_i].copy()
+        row[local_i] = INF
+        feas_mask = (row < INF // 4) & (int(d_depot[local_i]) + row + d_depot <= t0_budget)
+        feas_idx = np.nonzero(feas_mask)[0]
+        if len(feas_idx) == 0:
+            continue
+        f_dist = row[feas_idx]
+        order = np.argsort(f_dist)
+        if len(order) <= k_eff:
+            picked = feas_idx[order]
+        else:
+            thr = f_dist[order[k_eff - 1]]
+            tied = np.nonzero(f_dist[order] <= thr)[0]
+            take = min(cap_per_node, max(k_eff, len(tied)))
+            picked = feas_idx[order[:take]]
+        for loc_j in picked.tolist():
+            v = int(sub_arr[loc_j])
+            edge_set.add((u, v) if u < v else (v, u))
+
+        # Also add top 4 prize/(dist+0.5) neighbors so high-prize bridges are never missed.
+        if len(feas_idx) > k_eff:
+            ratio = sub_p[feas_idx] / (f_dist.astype(np.float64) + 0.5)
+            top_r = np.argpartition(-ratio, min(4, len(ratio) - 1))[:4]
+            for idx_r in top_r.tolist():
+                v = int(sub_arr[int(feas_idx[idx_r])])
+                edge_set.add((u, v) if u < v else (v, u))
+
+    return sorted(edge_set)
 
 
-def _solve_exact_branch_and_cut(
-    n: int,
+def _solve_sparse_bnc(
+    reachable_all: list[int],
     depot: int,
-    t0: int,
-    prizes: list[int],
-    dist: list[list[int]],
+    t0_budget: int,
+    prize: np.ndarray,
+    dist: np.ndarray,
+    best_route: list[int],
+    best_prize: int,
+    best_dist: int,
+    k_nn: int,
     deadline: float,
-) -> tuple[list[int], int, int] | None:
-    """Exact OP via iterative GSEC cutting planes in HiGHS for small instances."""
-    nodes = list(range(1, n + 1))
-    edges: list[tuple[int, int]] = []
-    inc: list[list[int]] = [[] for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        for j in range(i + 1, n + 1):
-            e_idx = len(edges)
-            edges.append((i, j))
-            inc[i].append(e_idx)
-            inc[j].append(e_idx)
+) -> tuple[list[int], int, int, bool]:
+    """Solve undirected Orienteering Problem via iterative GSEC Branch-and-Cut in HiGHS."""
+    edges = _build_sparse_edges(reachable_all, depot, t0_budget, prize, dist, best_route, k_nn)
+    if len(edges) < 3:
+        return best_route, best_prize, best_dist, False
 
-    num_e = len(edges)
-    num_vars = num_e + n  # 0..num_e-1: x_e; num_e..num_e+n-1: y_v (v=1..n)
+    m_nodes = len(reachable_all)
+    loc_of = {u: i for i, u in enumerate(reachable_all)}
+    depot_loc = loc_of[depot]
+    n_edges = len(edges)
+    num_vars = m_nodes + n_edges
 
-    # Objective: maximize sum_v p_v y_v => minimize -sum_v p_v y_v
-    col_cost = np.zeros(num_vars, dtype=np.float64)
-    for v in nodes:
-        col_cost[num_e + v - 1] = -float(prizes[v])
+    edge_loc = [(loc_of[u], loc_of[v]) for u, v in edges]
+    edge_d = np.array([float(dist[u, v]) for u, v in edges], dtype=np.float64)
+    node_p = np.array([float(prize[u]) for u in reachable_all], dtype=np.float64)
 
-    col_lower = np.zeros(num_vars, dtype=np.float64)
-    col_upper = np.ones(num_vars, dtype=np.float64)
-    col_lower[num_e + depot - 1] = 1.0  # y_depot = 1
+    # Objective: minimize -sum(prize_i * y_i) + tiny_eps * sum(d_e * x_e).
+    eps_d = 1.0 / (100.0 * max(1.0, float(t0_budget)))
+    col_cost = np.empty(num_vars, dtype=np.float64)
+    col_cost[:m_nodes] = -node_p
+    col_cost[m_nodes:] = eps_d * edge_d
 
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    row_lower: list[float] = []
-    row_upper: list[float] = []
+    col_lo = np.zeros(num_vars, dtype=np.float64)
+    col_hi = np.ones(num_vars, dtype=np.float64)
+    col_lo[depot_loc] = 1.0
 
-    # Row 0: sum t_e x_e <= t0
-    for e_idx, (i, j) in enumerate(edges):
-        rows.append(0)
-        cols.append(e_idx)
-        vals.append(float(dist[i][j]))
-    row_lower.append(-highspy.kHighsInf)
-    row_upper.append(float(t0))
-
-    # Rows 1..n: sum_{e in delta(v)} x_e - 2 y_v = 0
-    for v in nodes:
-        r_idx = v
-        for e_idx in inc[v]:
-            rows.append(r_idx)
-            cols.append(e_idx)
-            vals.append(1.0)
-        rows.append(r_idx)
-        cols.append(num_e + v - 1)
-        vals.append(-2.0)
-        row_lower.append(0.0)
-        row_upper.append(0.0)
+    inc: list[list[int]] = [[] for _ in range(m_nodes)]
+    for ei, (lu, lv) in enumerate(edge_loc):
+        inc[lu].append(ei)
+        inc[lv].append(ei)
 
     h = highspy.Highs()
     h.silent()
     h.setOptionValue("threads", 2)
-    h.setOptionValue("mip_rel_gap", 1e-7)
-    h.setOptionValue("mip_abs_gap", 0.5)
+    h.setOptionValue("presolve", "on")
+    h.addVars(num_vars, col_lo, col_hi)
+    h.changeColsCost(num_vars, np.arange(num_vars, dtype=np.int32), col_cost)
+    h.changeColsIntegrality(num_vars, np.arange(num_vars, dtype=np.int32), [highspy.HighsVarType.kInteger] * num_vars)
 
-    mat = csc_matrix((vals, (rows, cols)), shape=(n + 1, num_vars), dtype=np.float64)
-    lp = highspy.HighsLp()
-    lp.num_col_ = num_vars
-    lp.num_row_ = n + 1
-    lp.col_cost_ = col_cost
-    lp.col_lower_ = col_lower
-    lp.col_upper_ = col_upper
-    lp.row_lower_ = np.asarray(row_lower, dtype=np.float64)
-    lp.row_upper_ = np.asarray(row_upper, dtype=np.float64)
-    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
-    lp.a_matrix_.start_ = mat.indptr.astype(np.int32)
-    lp.a_matrix_.index_ = mat.indices.astype(np.int32)
-    lp.a_matrix_.value_ = mat.data
-    lp.integrality_ = [highspy.HighsVarType.kInteger] * num_vars
-    h.passModel(lp)
+    for i in range(m_nodes):
+        idx = np.array([i] + [m_nodes + ei for ei in inc[i]], dtype=np.int32)
+        val = np.array([-2.0] + [1.0] * len(inc[i]), dtype=np.float64)
+        h.addRow(0.0, 0.0, len(idx), idx, val)
+    h.addRow(-highspy.kHighsInf, float(t0_budget), n_edges, np.arange(m_nodes, num_vars, dtype=np.int32), edge_d)
 
-    for _ in range(40):
+    # Warm-start with current incumbent if it fits inside this edge graph.
+    edge_idx_map = {e: ei for ei, e in enumerate(edges)}
+
+    def _set_warm(route: list[int]) -> None:
+        if len(route) < 2:
+            return
+        full_r = [depot] + route + [depot]
+        sol_vec = np.zeros(num_vars, dtype=np.float64)
+        sol_vec[depot_loc] = 1.0
+        for v in route:
+            if v not in loc_of:
+                return
+            sol_vec[loc_of[v]] = 1.0
+        for idx in range(len(full_r) - 1):
+            u, v = full_r[idx], full_r[idx + 1]
+            e = (u, v) if u < v else (v, u)
+            ei = edge_idx_map.get(e)
+            if ei is None:
+                return
+            sol_vec[m_nodes + ei] = 1.0
+        try:
+            hs = highspy.HighsSolution()
+            hs.col_value = sol_vec.tolist()
+            h.setSolution(hs)
+        except Exception:
+            pass
+
+    _set_warm(best_route)
+
+    proved_graph_opt = False
+    other_reach = [u for u in reachable_all if u != depot]
+    max_iters = 40
+    for it in range(max_iters):
         rem = deadline - time.monotonic()
-        if rem <= 0.5:
-            return None
-        h.setOptionValue("time_limit", max(0.5, rem))
+        if rem <= 0.6:
+            break
+        per_it_cap = min(rem - 0.2, 8.0 if it < 4 else (12.0 if it < 12 else rem - 0.2))
+        h.setOptionValue("time_limit", max(0.3, per_it_cap))
+        h.setOptionValue("mip_rel_gap", 1e-6)
+        h.setOptionValue("mip_abs_gap", 0.5)
         h.run()
+
         info = h.getInfo()
         if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
-            return None
-        sol = h.getSolution().col_value
-        adj: dict[int, list[int]] = {v: [] for v in nodes}
-        visited_set = {v for v in nodes if sol[num_e + v - 1] > 0.5}
-        for e_idx, (i, j) in enumerate(edges):
-            if sol[e_idx] > 0.5:
-                adj[i].append(j)
-                adj[j].append(i)
+            break
+        cv = np.asarray(h.getSolution().col_value, dtype=np.float64)
+        if len(cv) != num_vars:
+            break
 
-        # Find connected components among visited nodes
-        comp_depot: set[int] = set()
-        q = deque([depot])
-        comp_depot.add(depot)
-        while q:
-            u = q.popleft()
-            for w in adj[u]:
-                if w not in comp_depot:
-                    comp_depot.add(w)
-                    q.append(w)
+        sel_e = [edges[ei] for ei in range(n_edges) if cv[m_nodes + ei] > 0.5]
+        depot_route, subtours = _extract_cycles(sel_e, depot)
 
-        outside = visited_set - comp_depot
-        if not outside:
-            # Connected single cycle! Reconstruct ordered tour from depot
-            tour = [depot]
-            prev_n = -1
-            cur = depot
-            while True:
-                nxt = adj[cur][0] if adj[cur][0] != prev_n else adj[cur][1]
-                if nxt == depot:
-                    break
-                tour.append(nxt)
-                prev_n = cur
-                cur = nxt
-            return tour, _tour_length(tour, dist), sum(prizes[v] for v in tour)
+        # Always evaluate the depot component (and greedy-fill any leftover budget with subtour nodes).
+        if _is_valid_route(depot_route, depot, t0_budget, dist):
+            cand_r = depot_route
+            cand_p, cand_d = _tour_stats(cand_r, depot, prize, dist)
+            if subtours and cand_d < t0_budget and time.monotonic() < deadline - 0.5:
+                sub_nodes = [v for comp in subtours for v in comp]
+                cand_r, cand_p, cand_d = _greedy_insert(
+                    cand_r, sub_nodes + other_reach, depot, t0_budget, prize, dist, min(deadline, time.monotonic() + 0.6)
+                )
+            if _is_valid_route(cand_r, depot, t0_budget, dist) and (
+                cand_p > best_prize or (cand_p == best_prize and cand_d < best_dist)
+            ):
+                best_route, best_prize, best_dist = cand_r, cand_p, cand_d
 
-        # Add GSEC cuts for each disconnected subtour C (not containing depot)
-        rem_nodes = set(outside)
-        while rem_nodes:
-            seed = next(iter(rem_nodes))
-            comp: set[int] = {seed}
-            q = deque([seed])
-            while q:
-                u = q.popleft()
-                for w in adj[u]:
-                    if w not in comp:
-                        comp.add(w)
-                        q.append(w)
-            rem_nodes -= comp
-            # Equivalent tight DFJ cut: sum_{e in E(comp)} x_e - sum_{v in comp\{u}} y_v <= 0
-            # Adding for up to 4 highest-prize vertices in comp cuts off subtours far faster.
-            in_e = [e_idx for e_idx, (i, j) in enumerate(edges) if i in comp and j in comp]
-            comp_sorted = sorted(comp, key=lambda v: prizes[v], reverse=True)
-            for u_keep in comp_sorted[: min(4, len(comp_sorted))]:
-                other_v = [num_e + v - 1 for v in comp if v != u_keep]
-                c_idx = np.asarray(in_e + other_v, dtype=np.int32)
-                c_val = np.asarray([1.0] * len(in_e) + [-1.0] * len(other_v), dtype=np.float64)
-                h.addRow(-highspy.kHighsInf, 0.0, len(c_idx), c_idx, c_val)
-    return None
+        if not subtours:
+            if h.getModelStatus() == highspy.HighsModelStatus.kOptimal:
+                proved_graph_opt = True
+            break
+
+        # Separate GSEC cut-set inequalities: sum_{e in delta(S)} x_e >= 2 * y_k.
+        added_cut = False
+        for comp in subtours:
+            comp_loc = {loc_of[u] for u in comp}
+            delta_vars = [m_nodes + ei for ei, (lu, lv) in enumerate(edge_loc) if (lu in comp_loc) != (lv in comp_loc)]
+            # Pick highest-prize node (and up to 2 nodes for large subtours) for tight cut-set rows.
+            comp_sorted = sorted(comp, key=lambda v: int(prize[v]), reverse=True)
+            targets = comp_sorted[:2] if len(comp_sorted) >= 6 else comp_sorted[:1]
+            for k_node in targets:
+                k_loc = loc_of[k_node]
+                if not delta_vars:
+                    # Disconnected component in sparse graph: forbid visiting k_node in this subgraph.
+                    h.changeColBounds(k_loc, 0.0, 0.0)
+                else:
+                    idx = np.array([k_loc] + delta_vars, dtype=np.int32)
+                    val = np.array([-2.0] + [1.0] * len(delta_vars), dtype=np.float64)
+                    h.addRow(0.0, highspy.kHighsInf, len(idx), idx, val)
+                added_cut = True
+        if not added_cut:
+            break
+        _set_warm(best_route)
+
+    return best_route, best_prize, best_dist, proved_graph_opt
+
+
+def _format_solution(route: list[int], depot: int, prize: np.ndarray, raw_of: list[int]) -> dict:
+    if len(route) >= 2:
+        tour_idx = [depot] + route + [depot]
+        visited_raw = [int(raw_of[depot])] + [int(raw_of[v]) for v in route]
+        edges_raw = [[int(raw_of[tour_idx[i]]), int(raw_of[tour_idx[i + 1]])] for i in range(len(tour_idx) - 1)]
+        tour_raw = [int(raw_of[v]) for v in tour_idx]
+        obj = float(int(prize[depot]) + sum(int(prize[v]) for v in route))
+        return {
+            "objective_value": obj,
+            "visited_nodes": visited_raw,
+            "edges": edges_raw,
+            "tour": tour_raw,
+        }
+    return {
+        "objective_value": float(int(prize[depot])),
+        "visited_nodes": [int(raw_of[depot])],
+        "edges": [],
+        "tour": [int(raw_of[depot]), int(raw_of[depot])],
+    }
 
 
 def solve(instance: dict, time_limit_s: int) -> dict:
-    start = time.monotonic()
-    deadline = start + max(1.0, float(time_limit_s) - 3.5)
+    t0 = time.monotonic()
+    tl = max(1.0, float(time_limit_s))
+    hard_deadline = t0 + max(0.8, min(tl - 1.5, tl * 0.88))
 
-    n, depot, t0, prizes, dist = _parse_instance(instance)
-    all_other = [v for v in range(1, n + 1) if v != depot]
-    # Reachable candidates (must be able to go depot -> v -> depot within t0)
-    candidates = [v for v in all_other if 2 * dist[depot][v] <= t0]
-    if len(candidates) < 2:
-        candidates = all_other
+    n_nodes, depot, t0_budget, prize, dist, raw_of = _parse_instance(instance)
+    if n_nodes <= 1 or t0_budget <= 0:
+        return _format_solution([], depot, prize, raw_of)
 
-    best_tour: list[int] | None = None
-    best_prize = -1
-    best_len = t0 + 1
+    reachable_customers = [
+        v
+        for v in range(n_nodes)
+        if v != depot
+        and dist[depot, v] < INF // 4
+        and dist[v, depot] < INF // 4
+        and int(dist[depot, v]) + int(dist[v, depot]) <= t0_budget
+    ]
+    if len(reachable_customers) < 2:
+        return _format_solution([], depot, prize, raw_of)
 
-    # 1. Exact Branch-and-Cut for small instances
-    if n <= 60:
-        exact_deadline = min(deadline, start + min(25.0, (deadline - start) * 0.65))
-        res = _solve_exact_branch_and_cut(n, depot, t0, prizes, dist, exact_deadline)
-        if res is not None:
-            best_tour, best_len, best_prize = res
-            # Proven optimal if exact solver finished well before deadline
-            if time.monotonic() < exact_deadline - 0.1:
-                return _format_solution(best_tour, prizes)
+    # Phase 1: Fast multi-start constructive + VND anytime fallback (~1.5s cap).
+    p1_deadline = min(hard_deadline - 0.5, t0 + min(2.0, tl * 0.08))
+    best_route: list[int] = []
+    best_prize = int(prize[depot])
+    best_dist = 0
 
-    # 2. Fast Multi-start + ILS for all instances (anytime fallback & large-scale engine)
-    rng = random.Random(42)
-    # Sort positive-prize candidates first for speed
-    pos_cands = [v for v in candidates if prizes[v] > 0]
-    search_cands = pos_cands if len(pos_cands) >= 2 else candidates
-
-    init_configs = [(1.0, 0.0), (1.5, 0.0), (2.0, 0.0), (0.7, 0.0), (1.0, 0.15), (1.3, 0.20)]
-    for power, noise in init_configs:
-        if time.monotonic() >= deadline:
+    for alpha in (1.0, 1.4, 0.7):
+        if time.monotonic() >= p1_deadline and best_route:
             break
-        seed = _initial_three_cycle(depot, search_cands, prizes, dist, t0, rng, randomize=(noise > 0.0))
-        if seed is None:
-            continue
-        tour, clen, cprize = seed
-        in_tour = [False] * (n + 1)
-        for v in tour:
-            in_tour[v] = True
-        clen, cprize = _greedy_insert(tour, in_tour, search_cands, prizes, dist, t0, clen, cprize, power, rng, noise)
-        clen, cprize = _local_search(tour, in_tour, search_cands, prizes, dist, t0, clen, cprize, deadline)
-        if cprize > best_prize or (cprize == best_prize and clen < best_len):
-            best_tour = list(tour)
-            best_prize = cprize
-            best_len = clen
+        r0, p0, d0 = _greedy_insert([], reachable_customers, depot, t0_budget, prize, dist, p1_deadline, alpha=alpha)
+        if _is_valid_route(r0, depot, t0_budget, dist):
+            r0, d0 = _two_opt(r0, depot, dist, min(p1_deadline, time.monotonic() + 0.4))
+            p0 = int(prize[depot]) + sum(int(prize[v]) for v in r0)
+            if p0 > best_prize or (p0 == best_prize and d0 < best_dist):
+                best_route, best_prize, best_dist = r0, p0, d0
 
-    # 3. Iterated Local Search (Segment Destroy + Repair + Local Search)
-    if best_tour is not None:
-        cur_tour = list(best_tour)
-        cur_prize = best_prize
-        stagnation = 0
-        # Stop early if small/medium and stuck for many rounds to keep time share low
-        max_stag = 40 if n <= 120 else 80
-        ils_deadline = min(deadline, start + (12.0 if n <= 100 else min(42.0, float(time_limit_s) - 5.0)))
+    # Phase 2: Adaptive Sparse-Graph Undirected HiGHS Branch-and-Cut.
+    reachable_all = [depot] + reachable_customers
+    m_reach = len(reachable_all)
+    if m_reach <= 125:
+        k_pass1 = m_reach
+    elif m_reach <= 700:
+        k_pass1 = 22
+    elif m_reach <= 1500:
+        k_pass1 = 14
+    else:
+        k_pass1 = 8
 
-        while time.monotonic() < ils_deadline and stagnation < max_stag:
-            # Restart from global best every few stagnant rounds
-            base_tour = list(best_tour) if (stagnation % 6 == 0) else list(cur_tour)
-            m = len(base_tour)
-            if m <= 4:
-                break
-            frac = rng.uniform(0.12, 0.35)
-            rem_cnt = max(1, min(m - 3, round((m - 1) * frac)))
-            if rng.random() < 0.7:
-                # Contiguous segment removal (keeps geographic cohesion)
-                s_idx = rng.randint(1, m - rem_cnt)
-                trial = base_tour[:s_idx] + base_tour[s_idx + rem_cnt :]
-            else:
-                # Random node removal
-                drop_pos = set(rng.sample(range(1, m), rem_cnt))
-                trial = [base_tour[i] for i in range(m) if i not in drop_pos]
+    rem = hard_deadline - time.monotonic()
+    bnc_deadline = time.monotonic() + max(0.5, rem * 0.72)
+    best_route, best_prize, best_dist, proved_opt = _solve_sparse_bnc(
+        reachable_all,
+        depot,
+        t0_budget,
+        prize,
+        dist,
+        best_route,
+        best_prize,
+        best_dist,
+        k_nn=k_pass1,
+        deadline=bnc_deadline,
+    )
 
-            trial_in = [False] * (n + 1)
-            for v in trial:
-                trial_in[v] = True
-            t_len = _tour_length(trial, dist)
-            t_prize = sum(prizes[v] for v in trial)
-            t_len = _two_opt(trial, dist, t_len)
+    # If full graph was proven optimal, return immediately with ultra-low time share.
+    if proved_opt and m_reach <= 125 and _is_valid_route(best_route, depot, t0_budget, dist):
+        return _format_solution(best_route, depot, prize, raw_of)
 
-            power = rng.choice((0.8, 1.0, 1.25, 1.6))
-            t_len, t_prize = _greedy_insert(
-                trial, trial_in, search_cands, prizes, dist, t0, t_len, t_prize, power=power, rng=rng, noise=0.12
-            )
-            t_len, t_prize = _local_search(trial, trial_in, search_cands, prizes, dist, t0, t_len, t_prize, ils_deadline)
+    # Phase 3: Full-matrix VND polish (catches any non-k-NN edge improvements & tightens tour).
+    rem_polish = hard_deadline - time.monotonic()
+    if best_route and rem_polish > 0.4:
+        # Cap polish time when sparse MIP already converged cleanly to keep time share low.
+        polish_cap = min(rem_polish - 0.1, 3.5 if proved_opt else min(12.0, rem_polish - 0.1))
+        pol_r, pol_p, pol_d = _vnd_polish(
+            best_route,
+            reachable_customers,
+            depot,
+            t0_budget,
+            prize,
+            dist,
+            time.monotonic() + polish_cap,
+        )
+        if _is_valid_route(pol_r, depot, t0_budget, dist) and (
+            pol_p > best_prize or (pol_p == best_prize and pol_d < best_dist)
+        ):
+            best_route, best_prize, best_dist = pol_r, pol_p, pol_d
 
-            if t_prize > best_prize or (t_prize == best_prize and t_len < best_len):
-                best_tour = list(trial)
-                best_prize = t_prize
-                best_len = t_len
-                cur_tour = list(trial)
-                cur_prize = t_prize
-                stagnation = 0
-            else:
-                stagnation += 1
-                if t_prize >= int(cur_prize * 0.985):
-                    cur_tour = trial
-                    cur_prize = t_prize
-
-    if best_tour is None:
-        # Emergency minimal 3-node tour
-        best_tour = [depot, all_other[0], all_other[1]]
-
-    return _format_solution(best_tour, prizes)
-
-
-def _format_solution(tour: list[int], prizes: list[int]) -> dict:
-    closed_tour = [*tour, tour[0]]
-    edges = [[closed_tour[i], closed_tour[i + 1]] for i in range(len(tour))]
-    visited_nodes = sorted(tour)
-    obj = float(sum(prizes[v] for v in tour))
-    return {
-        "objective_value": obj,
-        "visited_nodes": [int(v) for v in visited_nodes],
-        "edges": [[int(u), int(v)] for u, v in edges],
-        "tour": [int(v) for v in closed_tour],
-    }
+    if not _is_valid_route(best_route, depot, t0_budget, dist):
+        return _format_solution([], depot, prize, raw_of)
+    return _format_solution(best_route, depot, prize, raw_of)
 
 
 if __name__ == "__main__":
