@@ -13,6 +13,60 @@ requirements = []
 [agent]
 # The function `frontieror find-algorithms` runs for each problem. The rest of this table reaches it as `settings`.
 entry = "agent:find_algorithm"
-# This will be passed as `settings` to the `find_algorithm` function:
-model = "openai/gpt-5-nano" # Any OpenRouter model id.
-max_attempts = 5            # How many replies the model may give per problem
+max_attempts = 5
+
+# Role-based failover chains. Providers without a configured API key in `.env` are skipped automatically.
+[agent.roles]
+default = ["deepseek_flash", "qwen_max", "gemini_helium"]
+planner = ["deepseek_flash", "qwen_max", "gemini_helium"]
+coder = ["deepseek_flash", "qwen_max", "gemini_helium"]
+# Optional heavy escalation tier (e.g., for hard modeling or stubborn failures).
+escalate = ["deepseek_pro", "qwen_max", "gemini_helium"]
+
+[agent.providers.deepseek_flash]
+provider = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+wire_api = "responses"
+api_key_env = "DEEPSEEK_API_KEY"
+reasoning_effort = "max"
+stream = true
+timeout = 300.0
+max_tokens = 131072
+max_attempts = 3
+
+[agent.providers.deepseek_pro]
+provider = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-v4-pro"
+wire_api = "responses"
+api_key_env = "DEEPSEEK_API_KEY"
+reasoning_effort = "max"
+stream = true
+timeout = 300.0
+max_tokens = 131072
+max_attempts = 3
+
+[agent.providers.qwen_max]
+provider = "qwen"
+base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+model = "qwen4-max"
+wire_api = "responses"
+api_key_env = "DASHSCOPE_API_KEY"
+reasoning_effort = "high"
+stream = true
+timeout = 300.0
+max_tokens = 65536
+max_attempts = 3
+
+[agent.providers.gemini_helium]
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+model = "gemini-helium"
+wire_api = "chat_completions"
+api_key_env = "GEMINI_API_KEY"
+reasoning_effort = "medium"
+stream = true
+timeout = 180.0
+max_tokens = 32768
+max_attempts = 3
