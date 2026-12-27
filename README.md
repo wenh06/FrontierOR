@@ -152,15 +152,19 @@ uv run frontieror submit --wait          # Package, submit, and wait for evaluat
 - [algorithms/](algorithms): generated per-problem solver packages (`algorithms/<slug>/solve.py`) submitted to the portal.
 - [frontieror.toml](frontieror.toml): agent settings and extra Main-track PyPI packages (up to 50).
 - [pyproject.toml](pyproject.toml) & [.python-version](.python-version): `uv` workspace configuration (Python 3.14).
-- [.env.example](.env.example): template for local `.env` credentials (`FRONTIEROR_TOKEN`, `OPENROUTER_API_KEY`; `.env` is gitignored).
+- [SUBMISSIONS.md](SUBMISSIONS.md): detailed submission ledger tracking commit hashes, Docker checks, and per-instance scores.
+- [.env.example](.env.example): template for local `.env` credentials (`FRONTIEROR_TOKEN`, `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `GEMINI_API_KEY`; `.env` is gitignored).
 
 :point_right: [Back to TOC](#frontieror)
 
 ## Submissions
 
-| # | Stage | Date (UTC+8) | Commit | Submission ID | Score | Notes |
-| --- | --- | --- | --- | --- | :---: | --- |
-| 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | **`0.8313`** | Initial 8 handwritten solvers: `nagy2015` `1.0392`, `cordeau2006` `1.0222`, `barnhart2000` `0.9968`, `stocksim2026` `0.9187`, `wang2019_lmts` `0.9048`, `fischetti1998` `0.8580`, `bodur2017` `0.7517`, `hoffman1993` `0.1587` (`large_5` empty). |
+Full per-problem and per-instance breakdowns are maintained in [SUBMISSIONS.md](SUBMISSIONS.md).
+
+| # | Stage | Date (UTC+8) | Commit | Submission ID | Status | Score |
+| --- | --- | --- | --- | --- | --- | :---: |
+| 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** |
+| 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `queued` | _pending_ |
 
 :point_right: [Back to TOC](#frontieror)
 
