@@ -12,6 +12,7 @@ Pipeline per problem (`find_algorithm(problem, tools, settings)`):
 
 from __future__ import annotations
 
+import ast
 import json
 import threading
 import time
@@ -19,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from agent import prompts
-from agent.evaluator import CandidateRecord, evaluate_candidate, format_leaderboard, score_and_rank
+from agent.evaluator import CandidateRecord, _is_main_guard, evaluate_candidate, format_leaderboard, score_and_rank
 from agent.llm import LLMClient, LLMMessage, LLMResponse, LLMTruncatedError, UsageTracker, build_role_client
 from agent.profiler import ProblemProfile, profile_problem
 from agent.stress import execute_stress_generator
@@ -32,6 +33,7 @@ def find_algorithm(
     settings: dict[str, Any],
     *,
     role_clients: dict[str, LLMClient] | None = None,
+    seed_code: str | None = None,
 ) -> None:
     """Discover, stress-test, evolve, and save the best algorithm for one FrontierOR problem.
 
@@ -40,6 +42,8 @@ def find_algorithm(
         tools: Toolkit execution/logging/save interface.
         settings: The `[agent]` table from `frontieror.toml`.
         role_clients: Optional injected LLM clients keyed by role (used by offline tests).
+        seed_code: Optional existing solver code evaluated as `c00` baseline for zero-regression upgrades
+            and cross-pollination (unused during cold-start Stage 2 runs).
     """
     t_start = time.monotonic()
     cfg = _WorkflowConfig.from_settings(settings)
@@ -54,6 +58,7 @@ def find_algorithm(
             clients=clients,
             tracker=tracker,
             t_start=t_start,
+            seed_code=seed_code,
         )
     finally:
         if role_clients is None:
@@ -141,6 +146,7 @@ def _run_pipeline(
     clients: dict[str, LLMClient],
     tracker: UsageTracker,
     t_start: float,
+    seed_code: str | None = None,
 ) -> None:
     def budget_left() -> float:
         return cfg.problem_budget_s - (time.monotonic() - t_start)
@@ -193,6 +199,31 @@ def _run_pipeline(
     saved_best_id: str | None = None
     seq = 0
     state_lock = threading.Lock()
+    eval_lock = threading.Lock()
+
+    if seed_code and seed_code.strip():
+        clean_seed = _strip_data_loader(seed_code)
+        tools.log("evaluating existing baseline solver as c00 on public + stress instances")
+        with eval_lock:
+            seed_rec = evaluate_candidate(
+                candidate_id="c00",
+                strategy_name="existing_baseline",
+                stage="seed",
+                code=clean_seed,
+                tools=tools,
+                problem=problem,
+                stress_instances=stress_instances,
+            )
+        pool.append(seed_rec)
+        score_and_rank(pool, profile.objective)
+        if seed_rec.public_passed > 0:
+            saved_best_id = "c00"
+        tools.log(
+            f"c00 (existing_baseline): public {seed_rec.public_passed}/{seed_rec.public_total}"
+            + (f", stress {seed_rec.stress_passed}/{seed_rec.stress_total}" if seed_rec.stress_total else "")
+            + (f", pub_objs={seed_rec.public_objectives}" if seed_rec.public_objectives else "")
+            + (f", stress_objs={seed_rec.stress_objectives}" if seed_rec.stress_objectives else "")
+        )
 
     def next_candidate_id() -> str:
         nonlocal seq
@@ -232,6 +263,7 @@ def _run_pipeline(
             max_fix_attempts=cfg.max_fix_attempts,
             budget_left_fn=budget_left,
             register_fn=register_and_maybe_save,
+            eval_lock=eval_lock,
         )
         tools.log(
             f"strategy '{strategy['name']}' finished: best attempt {built.candidate_id} "
@@ -279,6 +311,7 @@ def _run_pipeline(
             max_fix_attempts=min(2, cfg.max_fix_attempts),
             budget_left_fn=budget_left,
             register_fn=register_and_maybe_save,
+            eval_lock=eval_lock,
         )
         ranked = score_and_rank(pool, profile.objective)
 
@@ -319,6 +352,7 @@ def _run_pipeline(
             max_fix_attempts=min(2, cfg.max_fix_attempts),
             budget_left_fn=budget_left,
             register_fn=register_and_maybe_save,
+            eval_lock=eval_lock,
         )
         ranked = score_and_rank(pool, profile.objective)
 
@@ -486,6 +520,7 @@ def _build_strategy_candidate(
     max_fix_attempts: int,
     budget_left_fn,
     register_fn,
+    eval_lock: threading.Lock,
 ) -> CandidateRecord:
     initial_prompt = prompts.implement_prompt(profile, tools.environment, strategy, plan_summary)
     return _run_generate_and_repair(
@@ -501,6 +536,7 @@ def _build_strategy_candidate(
         max_fix_attempts=max_fix_attempts,
         budget_left_fn=budget_left_fn,
         register_fn=register_fn,
+        eval_lock=eval_lock,
     )
 
 
@@ -516,6 +552,7 @@ def _stage_escalate(
     max_fix_attempts: int,
     budget_left_fn,
     register_fn,
+    eval_lock: threading.Lock,
 ) -> CandidateRecord:
     leaderboard_md = format_leaderboard(ranked, profile.objective)
     prompt_text = prompts.escalate_prompt(
@@ -537,6 +574,7 @@ def _stage_escalate(
         max_fix_attempts=max_fix_attempts,
         budget_left_fn=budget_left_fn,
         register_fn=register_fn,
+        eval_lock=eval_lock,
     )
 
 
@@ -554,6 +592,7 @@ def _run_generate_and_repair(
     max_fix_attempts: int,
     budget_left_fn,
     register_fn,
+    eval_lock: threading.Lock,
 ) -> CandidateRecord:
     system_msg = LLMMessage(role="system", content=prompts.SYSTEM_OR_EXPERT)
     task_msg = LLMMessage(role="user", content=initial_prompt)
@@ -589,18 +628,19 @@ def _run_generate_and_repair(
         cand_id = next_id_fn()
         tools.log_file(f"{cand_id}_{tag}.py", code)
 
-        record = evaluate_candidate(
-            candidate_id=cand_id,
-            strategy_name=strategy_name,
-            stage=tag,
-            code=code,
-            tools=tools,
-            problem=problem,
-            stress_instances=stress_instances,
-            parent_id=parent_id,
-            provider=resp.provider,
-            model=resp.model,
-        )
+        with eval_lock:
+            record = evaluate_candidate(
+                candidate_id=cand_id,
+                strategy_name=strategy_name,
+                stage=tag,
+                code=code,
+                tools=tools,
+                problem=problem,
+                stress_instances=stress_instances,
+                parent_id=parent_id,
+                provider=resp.provider,
+                model=resp.model,
+            )
         register_fn(record)
         if best_local is None or record.public_passed > best_local.public_passed:
             best_local = record
@@ -693,3 +733,16 @@ def _format_plan_summary(plan: dict[str, Any]) -> str:
         for b in bottlenecks:
             lines.append(f"  - {b}")
     return "\n".join(lines)
+
+
+def _strip_data_loader(code: str) -> str:
+    """Remove a trailing `if __name__ == '__main__':` block from an existing solve.py file."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    lines = code.splitlines()
+    for node in tree.body:
+        if _is_main_guard(node):
+            return "\n".join(lines[: node.lineno - 1]).rstrip() + "\n"
+    return code

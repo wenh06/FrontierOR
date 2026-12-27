@@ -32,6 +32,7 @@ SANDBOX_HARD_RULES = """\
 5. **16 MB Output JSON Limit**: Output JSON must strictly match `solution_json_schema` (plain Python `dict`, `list`, `str`, `int`, `float`, no `NaN`/`Inf`) and stay well below 16 MB. For sparse decision-variable maps, omit zero entries whenever allowed by the schema and checker.
 6. **Exact Objective Recomputation**: Recompute `"objective_value"` directly from your final projected decision variables using the exact problem/checker formula — never trust an unverified internal solver objective or scaled proxy.
 7. **Entry Point Contract**: Define `def solve(instance: dict, time_limit_s: int) -> dict:`. Do NOT parse CLI args, read/write files, hard-code instance data, or include `if __name__ == "__main__":`.
+8. **Hybrid Time-Budget Guard (CRITICAL)**: When combining an exact solver (HiGHS MIP / CP-SAT) with a fast heuristic/metaheuristic (ALNS / VND / LNS), NEVER skip the fast heuristic or give 100% of the deadline to MIP on medium/large instances. Unless the instance is trivially tiny, ALWAYS run a fast constructive + local-search phase first to secure a strong anytime incumbent (and warm-start the exact solver if supported), and cap the exact solver's time share (e.g., <=35-50% of remaining budget) so fast metaheuristic refinement is never starved.
 """
 
 NO_CODE_PROMPT = (
@@ -245,6 +246,7 @@ def evolve_prompt(
 Produce a next-generation `solve(instance, time_limit_s)` that strictly improves over `{best_candidate.candidate_id}`:
 - Preserve 100% pass rate on ALL public instances and ALL feasible stress instances.
 - Directly address the diagnosed weaknesses above (e.g., fix any stress timeout/infeasibility, tighten MIP/LP formulation or cuts, combine the fast heuristic warm-start from one candidate with the exact/local-search optimizer of another, add stronger neighborhood moves/shaking, or cut wasted time share while improving objective quality).
+- When hybridizing exact MIP/CP-SAT with a fast metaheuristic, NEVER skip the fast heuristic or starve it with 100% MIP budget on medium/large instances: keep a fast heuristic phase first and cap MIP's budget share so both medium and large scales improve simultaneously.
 - Output ONLY the complete improved Python code inside a single ```python ... ``` block.
 """
 

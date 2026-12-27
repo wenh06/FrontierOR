@@ -385,3 +385,47 @@ def test_find_algorithm_escalates_and_recovers_from_truncation(tmp_path: Path) -
 
     assert escalator.efforts == [None, "high"]
     assert tools.saved_codes and "RESCUED" in tools.saved_codes[-1]
+
+
+def test_find_algorithm_seed_code_prevents_regression(tmp_path: Path) -> None:
+    prob = _make_problem(tmp_path, with_large=True)
+
+    def fake_eval(code: str) -> Report:
+        if "BASELINE_STRONG" in code:
+            return Report(
+                [
+                    InstanceResult("tiny_instance", "ok", "", 0.2, 10, 50.0),
+                    InstanceResult("large_instance_1", "ok", "", 1.5, 30, 500.0),
+                ]
+            )
+        return Report(
+            [
+                InstanceResult("tiny_instance", "ok", "", 0.5, 10, 80.0),
+                InstanceResult("large_instance_1", "ok", "", 4.0, 30, 800.0),
+            ]
+        )
+
+    tools = _FakeTools(problem=prob, runs_dir=tmp_path / "runs", evaluator=fake_eval)
+    seed_with_main = (
+        "# BASELINE_STRONG\n"
+        "def solve(instance, time_limit_s):\n"
+        "    return {'objective_value': 50}\n\n"
+        "if __name__ == '__main__':\n"
+        "    pass\n"
+    )
+    planner = MockLLMClient(
+        ['```json\n{"strategies": [{"name": "s1", "paradigm": "p", "solver_stack": "x", "design": "d"}]}\n```']
+    )
+    coder = MockLLMClient(["```python\ndef solve(instance, time_limit_s): return {'objective_value': 80}\n```"])
+
+    find_algorithm(
+        prob,
+        tools,
+        {"workflow": {"num_strategies": 1, "max_fix_attempts": 0, "evolution_rounds": 0, "stress_mode": "off"}},
+        role_clients={"planner": planner, "coder": coder},
+        seed_code=seed_with_main,
+    )
+
+    summary = json.loads((tools.runs_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["saved_candidate_id"] == "c00"
+    assert not tools.saved_codes  # Baseline won, so weaker candidate never overwrote it!

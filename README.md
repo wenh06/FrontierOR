@@ -76,7 +76,7 @@ All official cutoffs use **EST (UTC−5)**; Beijing time (**UTC+8**, +13 h) is l
 
 | Stage | Dates (EST / UTC−5) | Dates (UTC+8) | Details & Submission Rules |
 | --- | --- | --- | --- |
-| **Testing Stage** | Ends Dec 27, 2026 23:59 | Ends Dec 28, 2026 12:59 | Practice problems (incl. `barnhart2000`, `cordeau2006`, `fischetti1998`, `nagy2015`, `hoffman1993`, `bodur2017`, plus newly added [`wang2019_lmts`](https://frontieror-challenge.com/problems/wang2019_lmts) & [`stocksim2026`](https://frontieror-challenge.com/problems/stocksim2026)). Up to **4 submissions/day**; unranked. |
+| **Testing Stage** | Ends Dec 29, 2026 23:59 (extended) | Ends Dec 30, 2026 12:59 | Practice problems (incl. `barnhart2000`, `cordeau2006`, `fischetti1998`, `nagy2015`, `hoffman1993`, `bodur2017`, plus newly added [`wang2019_lmts`](https://frontieror-challenge.com/problems/wang2019_lmts) & [`stocksim2026`](https://frontieror-challenge.com/problems/stocksim2026)). Up to **4 submissions/day**; unranked. |
 | **Stage 1 (Qualification)** | Jan 4 – Jan 29, 2027 (4 weekly rounds) | Jan 4 13:00 – Jan 30 12:59 | **40 problems total** (**10 problems/week**, released Mon 00:00 EST / Mon 13:00 UTC+8; submissions Mon–Fri, **1/day**, max **5/round**, daily reset 00:00 EST, closes Fri 23:59 EST / Sat 12:59 UTC+8). Must generate code via agentic workflows; **manual editing of generated code is allowed**. |
 | **Stage 2 Rules Posted** | Feb 1, 2027 (tentative) | Feb 2, 2027 | Exact Stage 2 autonomous agent submission & evaluation procedures announced. |
 | **Stage 2 (Finals)** | Feb 8 – Feb 14, 2027 | Feb 8 – Feb 15, 2027 | Finalists selected separately per track from Stage 1 rankings. Submit **autonomous agentic workflows**; evaluated on unseen problems/instances with **zero manual editing or human intervention**. |
@@ -158,7 +158,9 @@ uv run frontieror submit --wait          # Package, submit, and wait for evaluat
 
 ## Submissions
 
-_TBD — will record weekly round submissions, commit hashes, public/private scores, and time shares._
+| # | Stage | Date (UTC+8) | Commit | Submission ID | Score | Notes |
+| --- | --- | --- | --- | --- | :---: | --- |
+| 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | **`0.8313`** | Initial 8 handwritten solvers: `nagy2015` `1.0392`, `cordeau2006` `1.0222`, `barnhart2000` `0.9968`, `stocksim2026` `0.9187`, `wang2019_lmts` `0.9048`, `fischetti1998` `0.8580`, `bodur2017` `0.7517`, `hoffman1993` `0.1587` (`large_5` empty). |
 
 :point_right: [Back to TOC](#frontieror)
 

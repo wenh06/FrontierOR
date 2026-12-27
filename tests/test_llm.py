@@ -275,10 +275,10 @@ def test_project_frontieror_toml_and_failover(monkeypatch: pytest.MonkeyPatch) -
     assert set(configs) >= {"deepseek_flash", "deepseek_pro", "qwen_max", "gemini_helium"}
     assert configs["deepseek_flash"].wire_api == "responses"
     assert configs["deepseek_flash"].reasoning_effort == "max"
-    assert configs["deepseek_flash"].max_tokens == 131072
+    assert configs["deepseek_flash"].max_tokens == 262144
     assert configs["deepseek_flash"].stream is True
     assert configs["deepseek_pro"].reasoning_effort == "max"
-    assert configs["deepseek_pro"].max_tokens == 131072
+    assert configs["deepseek_pro"].max_tokens == 262144
     assert configs["qwen_max"].base_url == "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
     assert configs["qwen_max"].model == "qwen4-max"
     assert configs["qwen_max"].reasoning_effort == "high"
