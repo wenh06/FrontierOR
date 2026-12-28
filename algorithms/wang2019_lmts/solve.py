@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -3155,7 +3156,99 @@ def _mip_to_snapshot(n_by_cell, q_map, events, mip_routes, active_dests, capacit
     return out
 
 
-def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard_end):
+def _run_mip_inprocess(h, n_cols: int):
+    """Solves the loaded MIP in this process; returns (proved optimal, solution vector or None)."""
+    try:
+        h.run()
+    except Exception:
+        pass
+    status_str = str(h.getModelStatus()).lower()
+    proved = status_str.endswith("optimal") and "infeasible" not in status_str
+    return proved, _get_col_solution(h, n_cols)
+
+
+def _run_mip_killable(h, n_cols: int, kill_at: float):
+    """Solves the loaded MIP in a forked child that is killed at `kill_at` (monotonic clock).
+
+    HiGHS checks its time limit only between root cut rounds, and nothing inside a round is interrupted (nor do
+    its callbacks fire there): with a 21 s limit this phase ran for 37 s on a benchmark, and on one private
+    instance it left the MIP child after it without the time to find anything. The forked child writes every
+    improving solution to a file the moment it is found, so the parent can kill it at `kill_at` (this phase's
+    own limit plus a short grace) and still use the best one, and the MIP child after this phase keeps its time.
+    Without `fork`, or when the file cannot be created, the model is solved in-process as before.
+
+    Returns (proved optimal, solution vector or None).
+    """
+    try:
+        fd, path = tempfile.mkstemp(prefix="wang_mip_", suffix=".bin")
+        os.close(fd)
+    except OSError:
+        return _run_mip_inprocess(h, n_cols)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the fork warning about the BLAS thread pool
+            pid = os.fork()
+    except (AttributeError, OSError):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return _run_mip_inprocess(h, n_cols)
+
+    if pid == 0:
+        # Child: it must never return into the solver's own control flow.
+        try:
+            import highspy
+
+            def write(proved: bool, sol):
+                if sol is None or len(sol) != n_cols:
+                    return
+                tmp = f"{path}.tmp"
+                with open(tmp, "wb") as file:
+                    np.array([1 if proved else 0], dtype=np.int32).tofile(file)
+                    np.asarray(sol, dtype=np.float64).tofile(file)
+                os.replace(tmp, path)
+
+            h.enableCallbacks()
+            h.cbMipImprovingSolution.subscribe(lambda event: write(False, event.data_out.mip_solution))
+            h.run()
+            info = h.getInfo()
+            if info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
+                write(h.getModelStatus() == highspy.HighsModelStatus.kOptimal, list(h.getSolution().col_value))
+        except Exception:
+            pass
+        finally:
+            os._exit(0)
+
+    try:
+        while True:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
+            if time.monotonic() >= kill_at:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    os.waitpid(pid, 0)
+                break
+            time.sleep(0.05)
+    except ChildProcessError:
+        pass
+
+    proved, vector = False, None
+    try:
+        with open(path, "rb") as file:
+            raw = file.read()
+        if len(raw) == 4 + 8 * n_cols:
+            proved = bool(np.frombuffer(raw[:4], dtype=np.int32)[0])
+            vector = np.frombuffer(raw[4:], dtype=np.float64)
+    except (OSError, ValueError):
+        proved, vector = False, None
+    for stale in (path, f"{path}.tmp"):
+        with contextlib.suppress(OSError):
+            os.unlink(stale)
+    return proved, vector
+
+
+def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard_end, kill_at=None):
     if ctx is None:
         return None, None, False
 
@@ -3532,20 +3625,9 @@ def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard
         except Exception:
             pass
 
-        try:
-            h.run()
-        except Exception:
-            pass
-
-        status = None
-        try:
-            status = h.getModelStatus()
-        except Exception:
-            status = None
-        status_str = str(status).lower() if status is not None else ""
-        status_optimal = status_str.endswith("optimal") and "infeasible" not in status_str
-
-        sol_vector = _get_col_solution(h, n_cols)
+        if kill_at is None:
+            kill_at = time.monotonic() + run_rem + 1.5
+        status_optimal, sol_vector = _run_mip_killable(h, n_cols, kill_at)
         n_by_cell = None
         rounded_n_values = None
         valid_solution_found = False
@@ -3596,7 +3678,7 @@ def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard
                     h.setOptionValue("solver", "simplex")
                 except Exception:
                     pass
-                rem = hard_end - time.monotonic() - 0.15
+                rem = min(3.0, hard_end - time.monotonic() - 0.15)
                 if rem > 0.08:
                     try:
                         h.setOptionValue("time_limit", float(rem))
@@ -3967,8 +4049,22 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                 # avoided; use a tiny wrapper object replacement.
                 global _MIP_ARR_TIMES_CACHE
                 _MIP_ARR_TIMES_CACHE = (arr_times, arr_counts)
+                # The exact phase may run up to 8 s past its limit (the cut round that is in progress then is
+                # where the big models improve), but never into the time the MIP child needs afterwards.
+                child_reserve = max(15.0, budget * 0.42)
                 cand_snap, cand_obj, proved_optimal = solve_mip(
-                    ctx_local, routes, M, C, Ww, Wr, L, best_snapshot, best_obj, mip_end - time.monotonic(), deadline - 0.12
+                    ctx_local,
+                    routes,
+                    M,
+                    C,
+                    Ww,
+                    Wr,
+                    L,
+                    best_snapshot,
+                    best_obj,
+                    mip_end - time.monotonic(),
+                    deadline - 0.12,
+                    kill_at=min(mip_end + 8.0, deadline - 0.25 - child_reserve),
                 )
                 if cand_snap is not None and cand_obj is not None:
                     if best_obj is None or cand_obj < best_obj:
