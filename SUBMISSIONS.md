@@ -8,22 +8,30 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | --- | --- | --- | --- | --- | --- | :---: | --- |
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** | Initial 8 handwritten solvers; `nagy2015` (`1.0392`) and `cordeau2006` (`1.0222`) beat Gurobi; dragged down by `hoffman1993` (`0.1587`), `bodur2017` (`0.7517`), `fischetti1998` (`0.8580`). |
 | 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** | All 8/8 solvers upgraded. Big wins: `bodur2017` (`0.7517 → 0.9996`), `fischetti1998` (`0.8580 → 1.0000`), `nagy2015` (`1.0800`). **Regressions:** `wang2019_lmts` (`0.9048 → 0.6170`, `large_2` `1.0000 → 0.2668`), `stocksim2026` (`0.9187 → 0.9016`). `hoffman1993` still broken (`0.1382`; `large_5` partial cover). |
+| 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `pending` | — | Fixes for the Sub #2 regressions: `wang2019_lmts` (+ Sub #1 aggregate MIP), `stocksim2026` (+ Sub #1 MILP), `hoffman1993` (rewritten around SCIP/CP-SAT/HiGHS child engines). The other five solvers are unchanged from #2. `461` ahead at upload. |
 
 ---
 
-## Unsubmitted — fixes after Submission #2 (candidate for Submission #3)
+## Submission #3 — Testing Stage (`251e9aa4-4953-4fcf-80f6-164db352292e`)
 
-- **Commits:** `ddba1d0` (`hoffman1993`), `068fced` (`stocksim2026`), `48d0c17` (`wang2019_lmts`); the other five solvers are unchanged from Sub #2.
-- **Status:** not submitted; waiting for the user's go-ahead. `uv run --no-sync frontieror test --docker`: **12/12 passed**, public objectives identical to Sub #2.
+- **Submitted:** `2026-12-28 14:11 UTC+8` (`2026-12-28T06:11:31Z` server-side; `461` ahead at upload, the site estimated ~3,295 min to results)
+- **Status:** `pending` (queued). Results are recorded below once the site finishes.
+- **Commit:** `4ac6af0` (fixes: `ddba1d0` `hoffman1993`, `068fced` `stocksim2026`, `48d0c17` `wang2019_lmts`); the other five solvers are byte-identical to Sub #2 (`741a22e`).
+- **Archive:** `129.3 KB` compressed, 11 files (`python-3.14`, no extra PyPI requirements)
+- **Local Docker verification:** `uv run --no-sync frontieror test --docker`: **12/12** public instances passed, objectives identical to Sub #2. Re-checked on the submitted tree at 14:03–14:07 UTC+8: 3 public + 5 heavy synthetic instances, all feasible, slowest 56.4 s of 60 (`hoffman1993` `m3000_d2 = 3,416`, `m3000_d5 = 3,310`; `wang2019_lmts` `A1 = 11,516`, `S2 = 5,869`; `stocksim2026` `stress_large = 8,548,942`).
 - **Method:** no LLM calls and no external benchmark data for the Testing problems; every root cause was reproduced on synthetic instances generated from the public `tiny` shapes and the official checkers (`tmp/sub3_fix/`).
 
 | Problem | Root cause (from Sub #2) | Fix | Evidence (synthetic, 60 s, native unless noted) |
 | --- | --- | --- | --- |
-| `wang2019_lmts` (`0.6170`) | The evolved heuristic skips its own MIP above 2,500 trips, caps ALNS at ~5 s and leaves most of the budget unused; Sub #1's aggregate time-expanded MIP scored `1.0000 / 0.9203` on `large_2 / large_1`, but HiGHS overruns its time limit on 100K+-column models (presolve and the root LP cannot be interrupted: 12 s with no node). | Heuristic pipeline keeps the first 55% of the limit alone; then the Sub #1 MIP (`agg_mip.py`, vectorized, memory-capped) runs in a child with the rest and is killed at the deadline; parent re-verifies both and returns the cheaper. | 14 instances vs Sub #2 solver: better or equal on 9 (`A1` `11,876 → 10,659`, `S4` `23,606 → 20,549`, `C1` `29,477 → 25,339`), worse by 1–7% on 4 — within the solver's own run-to-run noise (`D1` ranges `25,690–29,949`). Docker: `S2` `5,869` 51.1 s, `A1` `10,588` 51.7 s, `F1` 7.9 s. |
+| `wang2019_lmts` (`0.6170`) | The evolved heuristic skips its own MIP above 2,500 trips, caps ALNS at ~5 s and leaves most of the budget unused; Sub #1's aggregate time-expanded MIP scored `1.0000 / 0.9203` on `large_2 / large_1`, but HiGHS overruns its time limit on 100K+-column models (presolve and the root LP cannot be interrupted: 12 s with no node). | Heuristic pipeline keeps the first 55% of the limit alone; then the Sub #1 MIP (`agg_mip.py`, vectorized, memory-capped) runs in a child with the rest and is killed at the deadline; parent re-verifies both and returns the cheaper. | 14 instances vs Sub #2 solver: better or equal on 9 (`A1` `11,876 → 10,659`, `S4` `23,606 → 20,549`, `C1` `29,477 → 25,339`), worse by 1–7% on 4 — within the solver's own run-to-run noise (`D1` ranges `25,690–29,949`). Docker: `S2` `5,869` 51.1 s; `A1` `10,588` and `11,516` in two runs (its native range is `10,659–11,876`; the MIP child finds nothing on `A1` in either mode, so the spread is the heuristic's own); `F1` 7.9 s. |
 | `hoffman1993` (`0.1382`) | The public instance is planted exact cover plus random distractor columns. With distractor ratio ≥ ~1.3 no HiGHS/CP-SAT pipeline finds any cover in a minute, and the old solver then output its preprocessing leftovers (`forced`), i.e. the partial cover seen on `large_5`. | Rewrite: checker-exact parsing → identical-column merge + singleton propagation → residual to killable child engines **SCIP → CP-SAT → HiGHS** (`spp_engines.py`), each streaming covers, parent verifying. Internal deadline `min(T−3, 0.93T)`. | 15 instances: never worse than Sub #2; **`m3000_d2 → 3,416`, `m3000_d5 → 3,310`, `m300_d5 → 413` (old solver: no cover on all three)**; `m3000_d13` 13 s vs 44 s. SCIP was the only engine that found covers in the dense regime. Docker: `m3000_d2` `3,416` 57.6 s, `m3000_d5` `3,310` 57.8 s. |
 | `stocksim2026` (`0.9016`) | Each solver wins one private instance (`large_2`: Sub #1 `0.9851` vs Sub #2 `0.8383`; `large_1/4`: the reverse). | Portfolio: evolved solver with 47% of the limit, then the Sub #1 MILP (`v1_milp.py`) in a child with the rest; the cheaper verified plan wins. | Objectives identical to Sub #2 on `tiny` + both stress instances (52–53 s native and Docker): neutral where one solver dominates, best-of-both expected online. |
 
 **What this cannot promise:** the private instance shapes are unknown and the synthetic sets did not reproduce two online symptoms (the `wang2019_lmts` collapse to `0.27` and the "`hoffman1993` feasible but 3× too expensive" `large_1`). All three changes are therefore built to be no worse than the better of Sub #1 / Sub #2 on any instance; the upside is bounded by the per-problem best-of-both oracle, `0.8864` overall (`~0.99` if `hoffman1993` reaches `1.0`).
+
+### Online Results
+
+_Pending. Testing is unranked and closes `2026-12-30 12:59 UTC+8`; if the ~55 h queue estimate holds, this result lands after the window shuts, i.e. no further Testing submission could react to it._
 
 ---
 

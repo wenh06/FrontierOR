@@ -165,6 +165,7 @@ Full per-problem and per-instance breakdowns are maintained in [SUBMISSIONS.md](
 | --- | --- | --- | --- | --- | --- | :---: |
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** |
 | 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** |
+| 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `pending` | — |
 
 :point_right: [Back to TOC](#frontieror)
 
