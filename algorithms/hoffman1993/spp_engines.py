@@ -127,10 +127,11 @@ def run_scip(data, budget, sink, workers):
     budget = max(0.2, budget - (time.monotonic() - start))
     solver.SetTimeLimit(int(budget * 1000))
 
-    # pywraplp has no solution callback, so SCIP streams nothing: interrupt it a little before its own limit
-    # so the process always gets to write the cover it found instead of being killed first.
+    # pywraplp has no solution callback, so SCIP streams nothing: interrupt it well before its own limit so the
+    # process always gets to write the cover it found instead of being killed first. Stopping and extracting the
+    # solution took about 0.4 s alone but over a second while sharing the two CPUs with another engine.
     def _watchdog():
-        time.sleep(max(0.2, budget - 0.8))
+        time.sleep(max(0.2, budget - min(2.5, max(0.8, budget / 10))))
         with contextlib.suppress(Exception):
             solver.InterruptSolve()
 
@@ -188,7 +189,7 @@ def run_highs(data, budget, sink, workers):
     h = highspy.Highs()
     h.silent()
     h.setOptionValue("threads", int(workers))
-    h.setOptionValue("time_limit", max(0.2, budget))
+    h.setOptionValue("time_limit", max(0.2, budget - min(2.0, max(0.5, budget / 10))))
     h.setOptionValue("mip_heuristic_effort", 0.3)
     h.passModel(lp)
     warm = data.get("warm")

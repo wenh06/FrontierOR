@@ -143,8 +143,16 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def run_engine(engine, workdir: Path, payload: Path, budget: float, workers: int, warm: Path | None):
-    """Runs one engine for at most `budget` seconds. Returns (result dict or None, finished_by_itself)."""
+def run_engine(engine, workdir: Path, payload: Path, budget: float, workers: int, warm: Path | None, delay: float = 0.0):
+    """Runs one engine for at most `budget` seconds, starting `delay` seconds from now.
+
+    Returns (result dict or None, finished_by_itself); nothing is started if less than 0.3 s would remain then.
+    """
+    if delay > 0:
+        time.sleep(delay)
+        budget -= delay
+    if budget < 0.3:
+        return None, False
     out_path = workdir / f"{engine}_out.json"
     helper = Path(__file__).resolve().parent / ENGINE_SCRIPT
     cmd = [
@@ -170,7 +178,9 @@ def run_engine(engine, workdir: Path, payload: Path, budget: float, workers: int
     except (OSError, ValueError):
         return None, False
     try:
-        proc.wait(timeout=max(0.5, budget + 0.4))
+        # Engines stop just before `budget` (their own limit less a margin); give them time to finish writing it,
+        # which takes longer when two of them share the CPUs, before killing what is left.
+        proc.wait(timeout=max(0.5, budget + 1.5))
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -241,26 +251,29 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                     best_local, best_obj = result["selected"], value
                 return result.get("status")
 
-            # SCIP first: on dense planted instances it was the only engine that found any cover within a
-            # minute (CP-SAT and HiGHS found none). On a modest residual it runs to its own end (optimal or
-            # infeasible); on a big one it gets most of the time and CP-SAT, then a warm-started HiGHS, take
-            # what is left, since no single engine covers every instance shape.
-            if len(alive) <= 30_000:
-                plan = [[("scip", 1, None)]]
-            else:
-                plan = [[("scip", 1, 0.6)], [("cpsat", 2, 0.5)], [("highs", 2, None)]]
+            # SCIP goes first and alone for a quarter of the budget: it finds the planted cover on dense instances
+            # within seconds, which no other engine does, and it must not share the two CPUs with a whole worker
+            # portfolio at that point (the sandbox ignores nice). CP-SAT then joins with two workers until the
+            # deadline: its portfolio solves the moderately constrained shapes where neither a single-threaded
+            # search nor a sequence of short attempts finds anything, and online one private instance was solved by
+            # almost every one-shot solver while the earlier sequential pipelines returned nothing. A warm-started
+            # HiGHS takes what is left if both end early without a proof.
+            plan = [
+                [("scip", 1, 0.0), ("cpsat", 2, 0.25)],
+                [("highs", 2, 0.0)],
+            ]
             for stage in plan:
                 remaining = hard - time.monotonic() - 0.5
                 if remaining < 1.0:
                     break
                 jobs = []
-                for engine, workers, share in stage:
-                    budget = remaining if share is None else max(1.0, remaining * share)
+                for engine, workers, delay in stage:
+                    late = remaining * delay
                     warm = None
                     if best_local is not None and stage is not plan[0]:
                         warm = workdir / f"warm_{engine}.json"
                         warm.write_text(json.dumps(best_local))
-                    jobs.append((engine, budget, workers, warm))
+                    jobs.append((engine, remaining - late, workers, warm, late))
                 if len(jobs) == 1:
                     outcomes = [run_engine(jobs[0][0], workdir, payload_path, *jobs[0][1:])]
                 else:
