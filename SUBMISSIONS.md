@@ -8,14 +8,14 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | --- | --- | --- | --- | --- | --- | :---: | --- |
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** | Initial 8 handwritten solvers; `nagy2015` (`1.0392`) and `cordeau2006` (`1.0222`) beat Gurobi; dragged down by `hoffman1993` (`0.1587`), `bodur2017` (`0.7517`), `fischetti1998` (`0.8580`). |
 | 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** | All 8/8 solvers upgraded. Big wins: `bodur2017` (`0.7517 → 0.9996`), `fischetti1998` (`0.8580 → 1.0000`), `nagy2015` (`1.0800`). **Regressions:** `wang2019_lmts` (`0.9048 → 0.6170`, `large_2` `1.0000 → 0.2668`), `stocksim2026` (`0.9187 → 0.9016`). `hoffman1993` still broken (`0.1382`; `large_5` partial cover). |
-| 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `pending` | — | Fixes for the Sub #2 regressions: `wang2019_lmts` (+ Sub #1 aggregate MIP), `stocksim2026` (+ Sub #1 MILP), `hoffman1993` (rewritten around SCIP/CP-SAT/HiGHS child engines). The other five solvers are unchanged from #2. `461` ahead at upload. |
+| 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `completed` | **`0.9915`** | Fixes for the Sub #2 regressions: `hoffman1993` `0.1382 → 1.0000` (both private instances at the reference), `wang2019_lmts` `0.6170 → 0.9173`, `stocksim2026` `0.9016 → 0.9061`; the other five unchanged. |
 
 ---
 
 ## Unsubmitted — `hoffman1993` engine race after Submission #3 (candidate for Submission #4)
 
 - **Commit:** `7e95a70` (`hoffman1993` only; the other seven solvers are unchanged from Submission #3)
-- **Status:** not submitted; waiting for the user's go-ahead. `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
+- **Status:** not submitted. Submission #3 has since scored `1.0000` on both private `hoffman1993` instances, so this is no longer needed for Testing; it is kept as a robustness gain for instance shapes the private set did not contain. `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
 - **Method:** no LLM calls and no private-instance data; the evidence is the public leaderboard's per-team category scores plus synthetic instances checked with the official checker.
 
 | Problem | Why Submission #3 is still at risk | Change | Evidence |
@@ -29,7 +29,8 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 ## Submission #3 — Testing Stage (`251e9aa4-4953-4fcf-80f6-164db352292e`)
 
 - **Submitted:** `2026-12-28 14:11 UTC+8` (`2026-12-28T06:11:31Z` server-side; `461` ahead at upload, the site estimated ~3,295 min to results)
-- **Status:** `pending` (queued). Results are recorded below once the site finishes.
+- **Completed:** `2026-12-28 18:54 UTC+8` (`2026-12-28T10:54:17Z`, ~4.7 h queue + run)
+- **Overall Score:** **`0.991510`** (Sub #2 `0.845677`, **`+0.1458`**; Sub #1 `0.831265`, `+0.1602`)
 - **Commit:** `4ac6af0` (fixes: `ddba1d0` `hoffman1993`, `068fced` `stocksim2026`, `48d0c17` `wang2019_lmts`); the other five solvers are byte-identical to Sub #2 (`741a22e`).
 - **Archive:** `129.3 KB` compressed, 11 files (`python-3.14`, no extra PyPI requirements)
 - **Local Docker verification:** `uv run --no-sync frontieror test --docker`: **12/12** public instances passed, objectives identical to Sub #2. Re-checked on the submitted tree at 14:03–14:07 UTC+8: 3 public + 5 heavy synthetic instances, all feasible, slowest 56.4 s of 60 (`hoffman1993` `m3000_d2 = 3,416`, `m3000_d5 = 3,310`; `wang2019_lmts` `A1 = 11,516`, `S2 = 5,869`; `stocksim2026` `stress_large = 8,548,942`).
@@ -45,7 +46,42 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ### Online Results
 
-_Pending. Testing is unranked and closes `2026-12-30 12:59 UTC+8`; if the ~55 h queue estimate holds, this result lands after the window shuts, i.e. no further Testing submission could react to it._
+Completed with an overall score of **`0.991510`**. `Δ` is against the same instance in Sub #2; `#1` is the Sub #1 instance score where it differs.
+
+| Problem | Problem Score (Δ) | Instance | Set | Instance Score | Δ | #1 |
+| --- | :---: | --- | :---: | :---: | :---: | :---: |
+| `nagy2015` | **`1.0800`** (`0`) | `large_instance_1` | public | `1.0659` | `0` | — |
+| | | `large_instance_2` | private | `1.1138` | `0` | — |
+| | | `large_instance_5` | private | `1.0463` | `0` | — |
+| `cordeau2006` | **`1.0303`** (`0`) | `large_instance_1` | private | `1.0459` | `0` | — |
+| | | `large_instance_2` | private | `1.0147` | `0` | — |
+| | | `large_instance_3` | public | `1.0000` | `0` | — |
+| `barnhart2000` | **`0.9988`** (`0`) | `large_instance_1` | private | `0.9988` | `0` | — |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `stocksim2026` | **`0.9061`** (`+0.0045`) | `large_instance_1` | private | `0.9656` | `-0.0414` | `0.9656` |
+| | | `large_instance_2` | private | `0.8933` | `+0.0549` | `0.9851` |
+| | | `large_instance_4` | private | `0.8594` | `0` | `0.8054` |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `wang2019_lmts` | **`0.9173`** (`+0.3003`) | `large_instance_1` | private | `0.9067` | `+0.2507` | `0.9203` |
+| | | `large_instance_2` | private | `0.9227` | `+0.6559` | `1.0000` |
+| | | `large_instance_4` | private | `0.9225` | `-0.0056` | `0.7942` |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `fischetti1998` | **`1.0000`** (`0`) | `large_instance_1` | public | `1.0000` | `0` | — |
+| | | `large_instance_2` | private | `1.0000` | `0` | — |
+| | | `large_instance_3` | private | `1.0000` | `0` | — |
+| `bodur2017` | **`0.9996`** (`0`) | `large_instance_1` | public | `0.9983` | `0` | — |
+| | | `large_instance_2` | private | `1.0036` | `0` | — |
+| | | `large_instance_5` | private | `0.9956` | `0` | — |
+| `hoffman1993` | **`1.0000`** (`+0.8618`) | `large_instance_1` | private | `1.0000` | `+0.7236` | `0.3174` |
+| | | `large_instance_5` | private | `1.0000` | `+1.0000` | `0.0000` |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+
+#### Diagnostic Takeaways
+
+1. **`hoffman1993` is solved (`0.1382 → 1.0000`, `+0.108` overall):** both private instances sit exactly at the reference, as they do for the 689 teams the leaderboard shows at `1.0000`. The rewrite's reading of the problem (planted cover; single-threaded SCIP finds it, HiGHS and CP-SAT do not) holds online, so the engine race below is no longer needed for Testing.
+2. **`wang2019_lmts` recovered but not to Sub #1's level (`0.9173`):** the collapse is gone (`large_2` `0.2668 → 0.9227`), yet the aggregate-MIP child only gets the last 45 % of the limit and falls short of the full-time Sub #1 MIP on `large_2` (`0.9227` vs `1.0000`) and `large_1` (`0.9067` vs `0.9203`), while `large_4` keeps the heuristic's result (`0.9225` vs `0.9281` when it had more time). The sequential split weakens both components; per-instance best of #1/#2 would be `0.9495`.
+3. **`stocksim2026` is the same story (`0.9061`):** with 47 % of the limit the evolved solver no longer reaches its `1.0069` on `large_1` (`0.9656`), and the Sub #1 MILP with the remaining half gets `0.8933` on `large_2` against `0.9851` with the whole limit. Per-instance best of #1/#2 is `0.9505`.
+4. **What remains to the leaders' `1.0417`:** `stocksim2026` (leaders `1.073–1.077`), `wang2019_lmts` (the leaders' Routing average implies ~`1.09`) and `barnhart2000` / `bodur2017` (`≈ 0.001` together).
 
 ### Leaderboard context (live board, 2026-12-28 15:30 UTC+8)
 
