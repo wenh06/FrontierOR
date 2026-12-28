@@ -319,7 +319,10 @@ class TreeModel:
         return vec
 
     def resolve(self, time_limit, free_mask, regular, express, warm):
-        """Re-solves with every order outside `free_mask` (B x N) pinned to the plan. Returns (regular, express, vector)."""
+        """Re-solves with every order outside `free_mask` (B x N) pinned to the plan.
+
+        Returns (regular, express, vector, proven) where `proven` says that the sub-MIP was solved to optimality.
+        """
         h = self.h
         h.setOptionValue("time_limit", max(0.2, float(time_limit)))
         lo, up = self.lb0.copy(), self.ub0.copy()
@@ -335,12 +338,13 @@ class TreeModel:
             h.setSolution(hs)
         h.run()
         info = h.getInfo()
+        proven = h.getModelStatus() == highspy.HighsModelStatus.kOptimal
         if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
             return None
         cv = np.asarray(h.getSolution().col_value)
         regular = [[round(cv[self.Q[b, j]]) for j in range(self.N)] for b in range(self.B)]
         express = [[round(cv[self.Ev[b, j]]) for j in range(self.N)] for b in range(self.B)]
-        return regular, express, cv
+        return regular, express, cv, proven
 
 
 def improve(d, regular, express, deadline, evaluate, rng=None, threads=1, poll=None):
@@ -348,6 +352,9 @@ def improve(d, regular, express, deadline, evaluate, rng=None, threads=1, poll=N
 
     `poll` is called after every slice; a plan it returns replaces the incumbent when the evaluator confirms it
     is cheaper, and the search continues from there.
+
+    A band whose sub-MIP was solved to optimality without improving the plan is left alone until the plan changes
+    elsewhere (that is when its pinned context changes); the time goes to the bands that hit their slice limit.
     """
     B = (1 << int(d["days"])) - 1
     N = len(d["items"])
@@ -364,21 +371,23 @@ def improve(d, regular, express, deadline, evaluate, rng=None, threads=1, poll=N
     T = model.T
     depth = model.depth
     bands = [(k, 1 if k >= T - 3 else 2) for k in range(T - 1)]
-    order = list(bands)
+    pending = list(bands)
+    settled: set = set()
     dry = 0
-    gained = 0
+    cycle_gain = 0
     while deadline - time.monotonic() > 0.5:
-        if not order:
-            # Two cycles in a row without any improvement: the plan is a local optimum of every band, and the
-            # minute is better left unused than spent re-solving the same sub-MIPs (a proven-optimal plan, or
-            # a small instance, stops here instead of at the deadline).
-            dry = dry + 1 if gained == 0 else 0
-            if dry >= 2:
+        if not pending:
+            # Every band proven optimal for this plan: a local optimum. Otherwise two passes in a row over the
+            # unproven bands without any improvement end the search as well; a proven-optimal plan or a small
+            # instance stops here long before the deadline.
+            dry = dry + 1 if cycle_gain == 0 else 0
+            cycle_gain = 0
+            if set(bands) <= settled or dry >= 2:
                 break
-            order = list(bands)
-            rng.shuffle(order)
-            gained = 0
-        k, width = order.pop()
+            pending = [b for b in bands if b not in settled]
+            rng.shuffle(pending)
+        band = pending.pop()
+        k, width = band
         free = np.zeros((B, N), dtype=bool)
         free[(depth >= k) & (depth < min(T - 1, k + width)), :] = True
         slice_s = min(SLICE_S, deadline - time.monotonic() - 0.3)
@@ -389,7 +398,10 @@ def improve(d, regular, express, deadline, evaluate, rng=None, threads=1, poll=N
             cand = evaluate(d, out[0], out[1])
             if cand is not None and cand < cost:
                 regular, express, warm, cost = out[0], out[1], out[2], cand
-                gained += 1
+                cycle_gain += 1
+                settled = {band} if out[3] else set()
+            elif out[3]:
+                settled.add(band)
         if poll is not None:
             new = poll()
             if new is not None and new[2] < cost:
@@ -397,5 +409,6 @@ def improve(d, regular, express, deadline, evaluate, rng=None, threads=1, poll=N
                 warm = model.plan_vector(regular, express)
                 if warm is None:
                     break
-                gained += 1
+                cycle_gain += 1
+                settled = set()
     return regular, express, cost
