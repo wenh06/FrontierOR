@@ -10,17 +10,40 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** | All 8/8 solvers upgraded. Big wins: `bodur2017` (`0.7517 → 0.9996`), `fischetti1998` (`0.8580 → 1.0000`), `nagy2015` (`1.0800`). **Regressions:** `wang2019_lmts` (`0.9048 → 0.6170`, `large_2` `1.0000 → 0.2668`), `stocksim2026` (`0.9187 → 0.9016`). `hoffman1993` still broken (`0.1382`; `large_5` partial cover). |
 | 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `completed` | **`0.9915`** | Fixes for the Sub #2 regressions: `hoffman1993` `0.1382 → 1.0000` (both private instances at the reference), `wang2019_lmts` `0.6170 → 0.9173`, `stocksim2026` `0.9016 → 0.9061`; the other five unchanged. |
 | 4 | Testing | 2026-12-28 23:41 | `c57b38e` | `0c912feb-4aae-4b4a-8d0a-6a4371e91a8f` | `completed` | **`0.9919`** | Both portfolios rebuilt and the `hoffman1993` engine race. `stocksim2026` `0.9061 → 0.9343` (`large_2` `0.8933 → 0.9780`); `wang2019_lmts` `0.9173 → 0.8925`: `large_2` `0.9227 → 1.0904` but `large_1` `0.9067 → 0.6559`; the other six problem scores unchanged. |
+| 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** | `wang2019_lmts` only: the pipeline's exact phase now runs in a child that is killed at its deadline, so the MIP child keeps its time. `large_1` `0.6559 → 0.9585` (best so far), `large_2` `1.0904 → 0.9636`, `large_4` `0.9313 → 0.9369`; problem `0.9530` (`+0.0605`). The other seven scores unchanged. |
 
 ---
 
-## Unsubmitted — `wang2019_lmts`: the exact phase of the pipeline in a killable child (candidate for Submission #5)
+## `wang2019_lmts`: the exact phase of the pipeline in a killable child (in Submission #5)
 
 - **Commit:** `f7436ca` (`wang2019_lmts` only; everything else is as in Submission #4). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
-- **Status:** not submitted. This is the fix for the `large_1` regression of Submission #4; whether it keeps that submission's `large_2` gain is the open question, since the two depend on the same seconds of the minute.
+- **Status:** submitted as Submission #5 (results below). It was the fix for the `large_1` regression of Submission #4; `large_2` did fall back as the open question anticipated.
 - **Root cause, confirmed natively:** HiGHS checks its time limit only between root cut rounds and nothing inside a round is interrupted. The interrupt callbacks do not fire inside a round either: with a 21 s limit the solve ended at 36.8 s and the first callback came at that same point; `mip_pool_soft_limit` and `mip_detect_symmetry` change nothing. On a 12-core machine the phase ran 0-14 s past its limit; on the slower sandbox CPUs the MIP child after it was left with too little time on `large_1`, where the child is what had produced `0.9067` (Submission #3, 18 s of child).
 - **Change:** the pipeline's exact phase now solves in a forked child that writes every improving solution to a file the moment it is found; the parent kills it at `min(limit + 8 s, deadline - 42 % of the budget)` and uses the best solution so far, so the MIP child always keeps 19-27 s. Without `fork`, or when no file can be created, the phase is solved in-process as before; the in-process fallback re-solve is capped at 3 s.
 - **Evidence:** Docker, 2 CPUs, 60 s: `A2 17,969` in 52.8 s, `B1 8,241`, `C1 26,124`, `S4 21,193`, `F1 53,322`, `S1 3,169` (Submission #4's version on the same six: `17,745`, `9,3xx`, `26,221`, `21,680`, `54,090`, `3,169`). Natively on the fourteen benchmarks the phase ends at 25-32 s where it ran to 35-37 s before and the child gets 19-27 s; the fourteen final objectives are within the pipeline's run-to-run spread of Submission #4's version (sum of ratios to the best known 14.74 against 14.50, driven by `A2`, which improves most in exactly the cut round that is now cut off).
 - **What this cannot promise:** `A2` on the benchmarks loses 2-14 % when the cut round is cut off at 32 s instead of running to 35-37 s; `large_2` may behave the same way and fall back towards `0.92`. The leaderboard keeps the best submission, so the team score cannot fall below `0.9919`, but a Submission #5 that is better on `large_1` and worse on `large_2` would be a wash and is not worth a slot.
+
+---
+
+## Submission #5 — Testing Stage (`5611a47d-d131-4559-ae2e-d72ff4f88f0b`)
+
+- **Submitted:** `2026-12-29 00:26 UTC+8` (`2026-12-28T16:26:15Z`; 4 ahead at upload). **Completed:** `00:28 UTC+8` (`16:28:10Z`, under two minutes). Two submissions left that day by the CLI's count.
+- **Commit:** `9131efb` = Submission #4 + `f7436ca` (`wang2019_lmts`: the pipeline's exact phase in a killable child, described above); the other seven solvers are byte-identical to Submission #4.
+- **Overall Score: `0.999508`** (Submission #4 `0.991946`, `+0.0076`; Submission #3 `0.991510`, `+0.0080`). The team's first score within `0.0005` of `1.0`.
+
+| Problem | Problem Score (Δ vs #4) | Instance | Set | Instance Score | Δ vs #4 | #3 |
+| --- | :---: | --- | :---: | :---: | :---: | :---: |
+| `wang2019_lmts` | **`0.9530`** (`+0.0605`) | `large_instance_1` | private | `0.9585` | `+0.3025` | `0.9067` |
+| | | `large_instance_2` | private | `0.9636` | `-0.1267` | `0.9227` |
+| | | `large_instance_4` | private | `0.9369` | `+0.0057` | `0.9225` |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| other seven | unchanged | | | | `0` | |
+
+#### Diagnostic Takeaways
+
+- **The diagnosis of Submission #4 was right.** With the exact phase stopped at its deadline, the MIP child got its 19-27 s and `large_1` went `0.6559 → 0.9585`, better than any earlier submission had it (Sub #1's MIP alone `0.9203`, Sub #3 `0.9067` with 18 s of child).
+- **`large_2` fell back `1.0904 → 0.9636`**, still above Sub #3's `0.9227`. Its gain lived in the root cut round that is now cut off at ~31 s, exactly as on benchmark `A2`; the two instances compete for the same seconds of the minute.
+- **Best of all submissions per instance would give `0.9964` on this problem** (`+0.0054` overall on top of this score). Getting both needs the cut round to finish without taking the child's time: the aggregate MIP child running in parallel during the exact phase (it slowed the exact phase badly on the benchmarks when tried with a cold child), a cheaper cut round, or a way to tell in advance which instances want the long exact phase.
 
 ---
 
