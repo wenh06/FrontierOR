@@ -89,6 +89,23 @@ class _MB:
 # "Not Set"), so this is decided once in solve() before the first model is solved and never changed.
 _HIGHS_THREADS = 2
 
+# Knobs of the evolved solver used by the portfolio in solve(); None keeps the evolved behaviour.
+# _SEED_PLAN: (regular, express) the coordinate descent starts from instead of zero orders.
+# _MIP_CAP_S: the length in seconds of its whole-tree MILP phase (the evolved rule is 44 % of what is left).
+# _POLISH_CAP_S: an upper bound in seconds on its final sweeps.
+# _EVOLVED_NO_MIP: runs the coordinate descent only.
+_SEED_PLAN = None
+_MIP_CAP_S = None
+_POLISH_CAP_S = None
+_EVOLVED_NO_MIP = False
+_TRACE = bool(os.environ.get("STOCKSIM_TRACE"))
+_T0 = time.monotonic()
+
+
+def _trace(message: str) -> None:
+    if _TRACE:
+        print(f"[stocksim t={time.monotonic() - _T0:5.1f}] {message}", file=sys.stderr, flush=True)
+
 
 def _solve_highs(mb, time_budget):
     if highspy is None or mb.infeas or time_budget <= 0.15:
@@ -523,6 +540,24 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
         zero_item_cost += c
     zero_obj = int(zero_item_cost)
     cur_obj = zero_obj
+
+    if _SEED_PLAN is not None:
+        try:
+            seed_q = np.asarray(_SEED_PLAN[0], dtype=np.int64).T.copy()
+            seed_e = np.asarray(_SEED_PLAN[1], dtype=np.int64).T.copy()
+        except Exception:
+            seed_q = seed_e = None
+        if seed_q is not None and seed_q.shape == q.shape and seed_e.shape == e.shape:
+            q[:, :] = seed_q
+            e[:, :] = seed_e
+            rebuild_aux_current()
+            seed_obj, seed_ok = evaluate_plan(q, e, do_check=True)
+            if seed_ok:
+                cur_obj = int(seed_obj)
+            else:
+                q.fill(0)
+                e.fill(0)
+                rebuild_aux_current()
 
     def repair_plan(cand_q, cand_e, repair_deadline):
         try:
@@ -2171,7 +2206,7 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
 
     can_relax = highspy is not None and est_relax is not None and est_relax[0] <= 320000 and B * N <= 15000
 
-    has_model = can_exact or can_relax
+    has_model = (can_exact or can_relax) and not _EVOLVED_NO_MIP
 
     if has_model and time.monotonic() < decision_deadline:
         quick_end = min(decision_deadline, time.monotonic() + max(0.25, 0.12 * (decision_deadline - time.monotonic())))
@@ -2188,7 +2223,7 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
         now = time.monotonic()
         remain = decision_deadline - now
         if remain > 0.8:
-            mip_cap = max(0.5, remain * 0.44)
+            mip_cap = max(0.5, remain * 0.44) if _MIP_CAP_S is None else min(max(0.5, remain), _MIP_CAP_S)
             mip_end = min(decision_deadline, now + mip_cap)
             build_end = min(mip_end, now + max(0.35, mip_cap * 0.30))
 
@@ -2225,8 +2260,12 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
                 except Exception:
                     pass
 
-    if time.monotonic() < decision_deadline:
-        run_coordinate_until(decision_deadline)
+    # Without a whole-tree model these are the only sweeps, so they keep the evolved deadline.
+    sweep_end = decision_deadline
+    if _POLISH_CAP_S is not None and has_model:
+        sweep_end = min(decision_deadline, time.monotonic() + _POLISH_CAP_S)
+    if time.monotonic() < sweep_end:
+        run_coordinate_until(sweep_end)
 
     final_obj = None
     final_feas = False
@@ -2256,10 +2295,8 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
     }
 
 
-# Path of the instance file when run from the command line; lets the v1_milp child reuse it instead of a copy.
+# Path of the instance file when run from the command line; lets the child processes reuse it instead of a copy.
 _INSTANCE_PATH = None
-# The Sub #1 MILP child, if any: it owns one of the sandbox's two CPUs while it runs.
-_V1_CHILD = None
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -2267,17 +2304,16 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def _start_v1_milp(instance: dict, budget_s: float, threads: int):
-    """Launches v1_milp.py (the Sub #1 MILP + coordinate polish) in a child; returns a handle or None."""
-    global _V1_CHILD
-    helper = Path(__file__).resolve().parent / "v1_milp.py"
-    if not helper.is_file() or budget_s < 5.0:
+def _start_child(script: str, instance: dict, budget_s: float, threads: int, extra: list[str]):
+    """Launches a solver module of this directory in a child; returns (proc, out_path, workdir) or None."""
+    helper = Path(__file__).resolve().parent / script
+    if not helper.is_file() or budget_s < 1.0:
         return None
-    workdir = Path(tempfile.mkdtemp(prefix="v1_milp_"))
+    workdir = Path(tempfile.mkdtemp(prefix=f"{script[:-3]}_"))
     instance_path = Path(_INSTANCE_PATH) if _INSTANCE_PATH and Path(_INSTANCE_PATH).is_file() else workdir / "instance.json"
     if instance_path.parent == workdir:
         instance_path.write_text(json.dumps(instance))
-    out_path = workdir / "v1_out.json"
+    out_path = workdir / "out.json"
     cmd = [
         sys.executable,
         str(helper),
@@ -2291,6 +2327,7 @@ def _start_v1_milp(instance: dict, budget_s: float, threads: int):
         str(int(max(1, budget_s))),
         "--threads",
         str(threads),
+        *extra,
     ]
     try:
         proc = subprocess.Popen(
@@ -2299,13 +2336,21 @@ def _start_v1_milp(instance: dict, budget_s: float, threads: int):
     except (OSError, ValueError):
         shutil.rmtree(workdir, ignore_errors=True)
         return None
-    _V1_CHILD = (proc, out_path, workdir)
-    return _V1_CHILD
+    return proc, out_path, workdir
 
 
-def _finish_v1_milp(handle, kill_at: float):
-    """Waits for the child until `kill_at` (killing it there), then returns its plan dict or None."""
-    global _V1_CHILD
+def _read_plan(path: Path):
+    """The plan a child wrote to `path` (children replace the file atomically), or None."""
+    try:
+        with path.open() as file:
+            result = json.load(file)
+    except (OSError, ValueError):
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _finish_child(handle, kill_at: float):
+    """Waits for the child until `kill_at` (killing it there), then returns its last plan or None."""
     if handle is None:
         return None
     proc, out_path, workdir = handle
@@ -2315,34 +2360,57 @@ def _finish_v1_milp(handle, kill_at: float):
         _kill_group(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
-    finally:
-        _V1_CHILD = None
-    result = None
-    if out_path.is_file():
-        try:
-            with out_path.open() as file:
-                result = json.load(file)
-        except (OSError, ValueError):
-            result = None
+    plan = _read_plan(out_path)
     shutil.rmtree(workdir, ignore_errors=True)
-    return result
+    return plan
 
 
-def _abandon_v1_milp() -> None:
-    """Kills the child if the foreground solver ended without collecting it."""
-    if _V1_CHILD is not None:
-        with contextlib.suppress(Exception):
-            _finish_v1_milp(_V1_CHILD, time.monotonic())
+def _abandon_child(handle) -> None:
+    """Kills the child if this process ends without collecting it."""
+    if handle is None:
+        return
+    _kill_group(handle[0])
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        handle[0].wait(timeout=1.0)
+    shutil.rmtree(handle[2], ignore_errors=True)
 
 
-def _improve_with_lns(instance: dict, best: dict, deadline: float, poll=None) -> dict:
-    """Level-band fix-and-optimize on the exact tree MILP (tree_lns.py); keeps `best` if that is not possible.
+def _verified(instance: dict, candidate):
+    """The candidate as a plan dict if the exact evaluator confirms its reported cost, else None."""
+    if not isinstance(candidate, dict):
+        return None
+    try:
+        from v1_milp import evaluate_tree
 
+        cost = evaluate_tree(instance, candidate["regular"], candidate["express"])
+    except Exception:
+        return None
+    if cost is None or cost != candidate.get("objective_value"):
+        return None
+    return {"regular": candidate["regular"], "express": candidate["express"], "objective_value": cost}
+
+
+def _cheaper(instance: dict, best: dict, candidate) -> dict:
+    """`candidate` if it verifies and is cheaper than `best`, else `best`."""
+    plan = _verified(instance, candidate)
+    return plan if plan is not None and plan["objective_value"] < best["objective_value"] else best
+
+
+def _improve(instance: dict, best: dict, deadline: float, poll=None) -> dict:
+    """Fix-and-optimize on the exact tree model until `deadline`; keeps `best` if that is not possible.
+
+    Level bands while the whole model is small enough for a 3-s slice, subtrees of one depth otherwise.
     `poll` is called between slices; when it returns a cheaper verified plan the search moves to it.
     """
     try:
-        from tree_lns import improve
+        import tree_lns
         from v1_milp import evaluate_tree
+
+        nodes_items = ((1 << int(instance["days"])) - 1) * len(instance["items"])
+        if nodes_items <= tree_lns.MAX_NODE_ITEMS:
+            improve = tree_lns.improve
+        else:
+            from subtree_lns import improve
 
         regular, express, cost = improve(
             instance, best["regular"], best["express"], deadline, evaluate_tree, threads=_HIGHS_THREADS, poll=poll
@@ -2354,61 +2422,98 @@ def _improve_with_lns(instance: dict, best: dict, deadline: float, poll=None) ->
     return best
 
 
-def solve(instance: dict, time_limit_s: int) -> dict:
-    """The evolved solver and the Sub #1 MILP + polish run at the same time, one CPU each, for the whole limit; the
-    cheaper plan is then improved by fix-and-optimize on the exact tree MILP for the rest of the minute.
+def _polish(instance: dict, best: dict) -> dict:
+    """Runs the evolved coordinate descent from `best` (no MILP, at most a few seconds) and keeps the cheaper plan.
 
-    The two starters win on different instance shapes (each beat the other on one private instance in Sub #1 vs
-    Sub #2) and both recompute their objective exactly, so returning the cheaper plan is always safe. Running them
-    one after the other with most of the limit (Sub #3) left each below its own earlier score on every private
-    instance, and the evolved solver needs its limit to be the full minute: with a 40 % limit it stops at 40 % of
-    its own working time and lands 3 % higher on a benchmark, which the fix-and-optimize phase cannot recover.
+    The descent finds what neither the MILPs nor the exact +-1 polish of v1_milp.py found: -1.1 % and -1.2 %
+    on two benchmarks when started from v1's final plan, and it never costs more than it finds.
     """
-    global _HIGHS_THREADS
+    global _SEED_PLAN, _EVOLVED_NO_MIP
+    _SEED_PLAN = (best["regular"], best["express"])
+    _EVOLVED_NO_MIP = True
+    try:
+        out = _solve_evolved(instance, 5)
+    except Exception:
+        return best
+    finally:
+        _SEED_PLAN = None
+        _EVOLVED_NO_MIP = False
+    return _cheaper(instance, best, out)
+
+
+def solve(instance: dict, time_limit_s: int) -> dict:
+    """The evolved solver first and alone, then the Sub #1 MILP on one CPU while fix-and-optimize runs on the
+    other; the cheaper plan is polished and improved for the rest of the minute.
+
+    The evolved solver's whole-tree MILP phase is what makes it strong on some shapes, and its decisive plan
+    appears between 18.5 s and 20 s of its 20-s box: with a limit of 18 s it is lost. Anything that slows the
+    solver down (the MILP child sharing the CPU, as in Submissions #4-#5; a slower machine) loses that plan and
+    3 % with it, which is what happened to `large_instance_1` (1.0069 alone in Submission #2, 0.9656 whenever
+    the child ran next to it). So the child only starts once the evolved solver has returned. The child needs
+    a long box for its own MILP: with a 25-s box it returns a plan worth 280K on a benchmark where 26 s give
+    254K, so its nominal budget is 45 s (a 26-s box) although it is stopped at `stop`; it writes every plan it
+    has to its output file on the way, so nothing is lost.
+    """
+    global _HIGHS_THREADS, _EVOLVED_NO_MIP
     start = time.monotonic()
     limit = float(time_limit_s)
-    hard = start + max(0.8, min(limit - 1.5, 0.93 * limit))
-    portfolio = limit >= 20.0
-    child = _start_v1_milp(instance, hard - 1.5 - start, threads=1) if portfolio else None
-    # Decided once, before the first HiGHS model is solved in this process (see _HIGHS_THREADS).
-    _HIGHS_THREADS = 1 if child is not None else 2
-    child_plan = {"best": None, "done": False}
+    if limit < 20.0:
+        _HIGHS_THREADS = 2
+        return _solve_evolved(instance, time_limit_s)
 
-    def verified(candidate):
-        """The candidate as a plan dict if the exact evaluator confirms its reported cost, else None."""
-        if not isinstance(candidate, dict):
-            return None
+    stop = start + max(0.8, min(limit - 5.5, 0.9 * limit))  # the MILP child is stopped here
+    end = start + limit - 3.0  # fix-and-optimize ends here
+    # One thread for every HiGHS model of this process: it shares the sandbox's two CPUs with the child.
+    _HIGHS_THREADS = 1
+    best = None
+    evolved = _start_child("solve.py", instance, limit, threads=2, extra=["--evolved-only"])
+    if evolved is not None:
+        best = _verified(instance, _finish_child(evolved, min(stop - 10.0, start + 0.9 * limit)))
+    if best is None:
+        _trace("evolved child gave nothing: descent alone in this process")
+        saved = _EVOLVED_NO_MIP
+        _EVOLVED_NO_MIP = True
         try:
-            from v1_milp import evaluate_tree
-
-            cost = evaluate_tree(instance, candidate["regular"], candidate["express"])
+            best = _verified(instance, _solve_evolved(instance, min(time_limit_s, max(1, int(stop - time.monotonic() - 2.0)))))
         except Exception:
-            return None
-        if cost is None or cost != candidate.get("objective_value"):
-            return None
-        return {"regular": candidate["regular"], "express": candidate["express"], "objective_value": cost}
+            best = None
+        finally:
+            _EVOLVED_NO_MIP = saved
+    if best is None:
+        best = {"regular": [], "express": [], "objective_value": 0}
+    _trace(f"evolved plan {best['objective_value']}")
+
+    child = _start_child("v1_milp.py", instance, min(45.0, 0.75 * limit), threads=1, extra=[])
+    seen = {"mtime": None}
 
     def collect():
-        """(regular, express, cost) of the child once it has exited and the plan is verified; None before that."""
-        if child is None or child_plan["done"] or child[0].poll() is None:
+        """(regular, express, cost) of the child's newest verified plan, or None."""
+        if child is None:
             return None
-        child_plan["best"] = verified(_finish_v1_milp(child, time.monotonic()))
-        child_plan["done"] = True
-        plan = child_plan["best"]
-        return (plan["regular"], plan["express"], plan["objective_value"]) if plan is not None else None
+        try:
+            mtime = child[1].stat().st_mtime_ns
+        except OSError:
+            return None
+        if mtime == seen["mtime"]:
+            return None
+        seen["mtime"] = mtime
+        plan = _verified(instance, _read_plan(child[1]))
+        if plan is None:
+            return None
+        _trace(f"child plan {plan['objective_value']}")
+        return plan["regular"], plan["express"], plan["objective_value"]
 
     try:
-        best = _solve_evolved(instance, time_limit_s)
-        if portfolio:
-            best = _improve_with_lns(instance, best, start + limit - 3.0, poll=collect)
-        if not child_plan["done"]:
-            child_plan["best"] = verified(_finish_v1_milp(child, hard))
-            child_plan["done"] = True
+        best = _improve(instance, best, stop, poll=collect)
+        _trace(f"after phase 1 {best['objective_value']}")
+        best = _cheaper(instance, best, _finish_child(child, stop))
+        best = _polish(instance, best)
+        _trace(f"after polish {best['objective_value']}")
+        if end - time.monotonic() > 1.5:
+            best = _improve(instance, best, end)
     finally:
-        _abandon_v1_milp()
-    candidate = child_plan["best"]
-    if candidate is not None and candidate["objective_value"] < best["objective_value"]:
-        return candidate
+        _abandon_child(child)
+    _trace(f"final {best['objective_value']}")
     return best
 
 
@@ -2423,13 +2528,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("--problem", "--instance", "--output", "--time-limit"):
         parser.add_argument(name, required=True)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--evolved-only", action="store_true")
     args = parser.parse_args()
 
     _INSTANCE_PATH = args.instance
+    _HIGHS_THREADS = max(1, args.threads)
     with open(args.instance) as file:
         instance = json.load(file)
 
-    solution = solve(instance, int(args.time_limit))
+    if args.evolved_only:
+        # 21 s at a 60-s limit, proportionally less at shorter ones so that the solver still returns in time.
+        _MIP_CAP_S = min(21.0, 0.35 * int(args.time_limit))
+        _POLISH_CAP_S = 4.0
+        solution = _solve_evolved(instance, int(args.time_limit))
+    else:
+        solution = solve(instance, int(args.time_limit))
 
-    with open(args.output, "w") as file:
+    tmp = args.output + ".tmp"
+    with open(tmp, "w") as file:
         json.dump(solution, file, default=_plain, allow_nan=False)
+    os.replace(tmp, args.output)

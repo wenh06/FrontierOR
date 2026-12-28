@@ -13,6 +13,7 @@ Strategy:
 
 from __future__ import annotations
 
+import os
 import time
 
 import highspy
@@ -461,8 +462,15 @@ def _coordinate_polish(
     express: list[list[int]],
     best_cost: int,
     deadline: float,
+    progress=None,
 ) -> tuple[list[list[int]], list[list[int]], int]:
-    """Fast coordinate-descent polish directly against exact evaluate_tree()."""
+    """Fast coordinate-descent polish directly against exact evaluate_tree().
+
+    `progress`, if given, is called with the current plan every couple of seconds once it has improved, so
+    that a caller who has to kill this process still gets it.
+    """
+    reported = best_cost
+    next_report = time.monotonic() + 2.0
     T = int(d["days"])
     n = len(d["items"])
     B = (1 << T) - 1
@@ -518,12 +526,21 @@ def _coordinate_polish(
                             improved = True
                         else:
                             regular[node][j] = cur_q
+            if progress is not None and best_cost < reported and time.monotonic() >= next_report:
+                next_report = time.monotonic() + 2.0
+                reported = best_cost
+                progress(_plan(regular, express, best_cost))
         if not improved:
             break
     return regular, express, best_cost
 
 
-def solve(instance: dict, time_limit_s: int, threads: int = 2) -> dict:
+def _plan(regular, express, cost) -> dict:
+    return {"regular": regular, "express": express, "objective_value": int(cost)}
+
+
+def solve(instance: dict, time_limit_s: int, threads: int = 2, progress=None) -> dict:
+    """`progress` is called with the best plan so far after each MILP stage and during the polish."""
     start = time.monotonic()
     deadline = start + max(1.0, float(time_limit_s) - 3.5)
 
@@ -549,6 +566,8 @@ def solve(instance: dict, time_limit_s: int, threads: int = 2) -> dict:
             c = evaluate_tree(instance, cand_r, cand_e)
             if c is not None and c < best_cost:
                 best_reg, best_exp, best_cost = cand_r, cand_e, c
+                if progress is not None:
+                    progress(_plan(best_reg, best_exp, best_cost))
 
     # 2. If large tree (or strict MILP didn't beat baseline), try relaxed MILP + strict-FIFO repair
     rem = deadline - time.monotonic()
@@ -559,11 +578,13 @@ def solve(instance: dict, time_limit_s: int, threads: int = 2) -> dict:
             c = evaluate_tree(instance, cand_r, cand_e)
             if c is not None and c < best_cost:
                 best_reg, best_exp, best_cost = cand_r, cand_e, c
+                if progress is not None:
+                    progress(_plan(best_reg, best_exp, best_cost))
 
     # 3. Coordinate polish if time remains and not tiny proven-optimal
     rem = deadline - time.monotonic()
     if size_metric > 200 and rem > 1.0:
-        best_reg, best_exp, best_cost = _coordinate_polish(instance, best_reg, best_exp, best_cost, deadline)
+        best_reg, best_exp, best_cost = _coordinate_polish(instance, best_reg, best_exp, best_cost, deadline, progress)
 
     # Exact integer recompute matching feasibility_check.replay()
     final_cost = evaluate_tree(instance, best_reg, best_exp)
@@ -597,7 +618,11 @@ if __name__ == "__main__":
     with open(args.instance) as file:
         instance = json.load(file)
 
-    solution = solve(instance, int(args.time_limit), threads=args.threads)
+    def _write(path, solution):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as file:
+            json.dump(solution, file, default=_plain, allow_nan=False)
+        os.replace(tmp, path)
 
-    with open(args.output, "w") as file:
-        json.dump(solution, file, default=_plain, allow_nan=False)
+    solution = solve(instance, int(args.time_limit), threads=args.threads, progress=lambda plan: _write(args.output, plan))
+    _write(args.output, solution)

@@ -16,7 +16,9 @@ import highspy
 import numpy as np
 from scipy.sparse import coo_matrix
 
-MAX_NODE_ITEMS = 20_000
+# Above this many node-items a 3-s slice no longer gets through presolve and the root LP: on a 12,000-node-item
+# benchmark 17 slices in 55 s changed nothing. Bigger trees go to subtree_lns.py.
+MAX_NODE_ITEMS = 8_000
 SLICE_S = 3.0
 
 
@@ -27,8 +29,11 @@ class TreeModel:
     global executor at the first run() and every later run() with a different count fails at once with kError.
     """
 
-    def __init__(self, d: dict, threads: int = 1):
+    def __init__(self, d: dict, threads: int = 1, extra_arrivals: dict | None = None, express_used0: int = 0):
+        """`extra_arrivals` {(node, item): units} and `express_used0` describe the boundary of a subtree model."""
         self.d = d
+        self.extra_arrivals = extra_arrivals or {}
+        self.express_used0 = int(express_used0)
         self.threads = int(threads)
         items = d["items"]
         sups = d["suppliers"]
@@ -43,6 +48,7 @@ class TreeModel:
         exp_cap = [int(v) for v in d["express_capacity"]]
         E = int(d["express_days"])
         self.E = E
+        budget = max(0, E - self.express_used0)
         demand = d["demand"]
         self.demand = demand
         pack = [int(it["pack"]) for it in items]
@@ -147,11 +153,12 @@ class TreeModel:
         self.CNT = [0] * B
         for b in range(B):
             if b == 0:
-                row([(self.V[0], 1)], -inf, E)
+                row([(self.V[0], 1)], -inf, budget)
             else:
-                c = var(0, 0, E, False)
+                c = var(0, 0, budget, False)
                 self.CNT[b] = c
-                row([(c, 1), (self.V[b], -1), (self.CNT[(b - 1) >> 1], -1)], 0, 0)
+                parent = (b - 1) >> 1
+                row([(c, 1), (self.V[b], -1), (self.V[0] if parent == 0 else self.CNT[parent], -1)], 0, 0)
 
         # Stock on hand by remaining life (index 0 expires today if unsold), before sales.
         self.I = [[None] * N for _ in range(B)]
@@ -171,7 +178,8 @@ class TreeModel:
                     terms = [(ib[H - 1], 1), (Ev[b, j], -pack[j])]
                     if t >= lead[j]:
                         terms.append((Q[ancestor(b, lead[j]), j], -pack[j]))
-                    row(terms, 0, 0)
+                    extra = self.extra_arrivals.get((b, j), 0)
+                    row(terms, extra, extra)
                 cold_terms += [(ib[a], vol[j]) for a in range(H)]
             row(cold_terms, -inf, cold)
 
@@ -263,7 +271,7 @@ class TreeModel:
                 vec[self.Q[b, j]] = regular[b][j]
                 vec[self.Ev[b, j]] = express[b][j]
                 H = self.Hs[j]
-                fresh = express[b][j] * self.pack[j]
+                fresh = express[b][j] * self.pack[j] + self.extra_arrivals.get((b, j), 0)
                 if b > 0 and t >= self.lead[j]:
                     anc = b
                     for _ in range(self.lead[j]):
@@ -290,7 +298,7 @@ class TreeModel:
             cnt_node[b] = int(vec[self.V[b]]) + (cnt_node[(b - 1) >> 1] if b > 0 else 0)
             if b > 0:
                 vec[self.CNT[b]] = cnt_node[b]
-            if cnt_node[b] > self.E:
+            if cnt_node[b] > max(0, self.E - self.express_used0):
                 return None
             for bit in (0, 1):
                 edge = 2 * b + bit
