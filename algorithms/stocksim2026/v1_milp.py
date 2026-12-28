@@ -156,7 +156,9 @@ def evaluate_tree(d: dict, regular: list[list[int]], express: list[list[int]]) -
     return int(total)
 
 
-def _solve_milp(d: dict, time_budget: float, strict_fifo: bool) -> tuple[list[list[int]], list[list[int]]] | None:
+def _solve_milp(
+    d: dict, time_budget: float, strict_fifo: bool, threads: int = 2
+) -> tuple[list[list[int]], list[list[int]]] | None:
     """Build and solve exact (or relaxed-FIFO) MILP in HiGHS."""
     T = int(d["days"])
     items = d["items"]
@@ -391,7 +393,7 @@ def _solve_milp(d: dict, time_budget: float, strict_fifo: bool) -> tuple[list[li
 
     h = highspy.Highs()
     h.silent()
-    h.setOptionValue("threads", 2)
+    h.setOptionValue("threads", int(threads))
     h.setOptionValue("time_limit", max(0.5, time_budget))
     h.setOptionValue("mip_rel_gap", 1e-6)
     h.setOptionValue("mip_abs_gap", 0.5)
@@ -521,7 +523,7 @@ def _coordinate_polish(
     return regular, express, best_cost
 
 
-def solve(instance: dict, time_limit_s: int) -> dict:
+def solve(instance: dict, time_limit_s: int, threads: int = 2) -> dict:
     start = time.monotonic()
     deadline = start + max(1.0, float(time_limit_s) - 3.5)
 
@@ -541,7 +543,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
 
     # 1. Exact strict-FIFO MILP for small/medium trees
     if size_metric <= 5000 and rem > 1.0:
-        res = _solve_milp(instance, min(rem * 0.80, 42.0), strict_fifo=True)
+        res = _solve_milp(instance, min(rem * 0.80, 42.0), strict_fifo=True, threads=threads)
         if res is not None:
             cand_r, cand_e = res
             c = evaluate_tree(instance, cand_r, cand_e)
@@ -551,7 +553,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     # 2. If large tree (or strict MILP didn't beat baseline), try relaxed MILP + strict-FIFO repair
     rem = deadline - time.monotonic()
     if (size_metric > 5000 or best_cost == base_cost) and B * n <= 12_000 and rem > 1.5:
-        res = _solve_milp(instance, min(rem * 0.65, 30.0), strict_fifo=False)
+        res = _solve_milp(instance, min(rem * 0.65, 30.0), strict_fifo=False, threads=threads)
         if res is not None:
             cand_r, cand_e = _repair_cold_capacity(instance, res[0], res[1])
             c = evaluate_tree(instance, cand_r, cand_e)
@@ -589,12 +591,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("--problem", "--instance", "--output", "--time-limit"):
         parser.add_argument(name, required=True)
+    parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
 
     with open(args.instance) as file:
         instance = json.load(file)
 
-    solution = solve(instance, int(args.time_limit))
+    solution = solve(instance, int(args.time_limit), threads=args.threads)
 
     with open(args.output, "w") as file:
         json.dump(solution, file, default=_plain, allow_nan=False)

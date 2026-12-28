@@ -2,6 +2,7 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -83,6 +84,12 @@ class _MB:
             vals.append(c)
 
 
+# HiGHS thread count for every HiGHS instance in this process. HiGHS 1.15 fixes its global executor at the first
+# run() and every later run() with a different count fails at once with kError (no solution, model status
+# "Not Set"), so this is decided once in solve() before the first model is solved and never changed.
+_HIGHS_THREADS = 2
+
+
 def _solve_highs(mb, time_budget):
     if highspy is None or mb.infeas or time_budget <= 0.15:
         return None
@@ -155,7 +162,7 @@ def _solve_highs(mb, time_budget):
             except Exception:
                 pass
         try:
-            h.setOptionValue("threads", 2)
+            h.setOptionValue("threads", _HIGHS_THREADS)
         except Exception:
             pass
         try:
@@ -2251,6 +2258,8 @@ def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
 
 # Path of the instance file when run from the command line; lets the v1_milp child reuse it instead of a copy.
 _INSTANCE_PATH = None
+# The Sub #1 MILP child, if any: it owns one of the sandbox's two CPUs while it runs.
+_V1_CHILD = None
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -2258,74 +2267,148 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def _run_v1_milp(instance: dict, budget_s: float):
-    """Runs v1_milp.py (the Sub #1 MILP + coordinate polish) in a child that is killed at the deadline."""
+def _start_v1_milp(instance: dict, budget_s: float, threads: int):
+    """Launches v1_milp.py (the Sub #1 MILP + coordinate polish) in a child; returns a handle or None."""
+    global _V1_CHILD
     helper = Path(__file__).resolve().parent / "v1_milp.py"
-    if not helper.is_file():
+    if not helper.is_file() or budget_s < 5.0:
         return None
-    with tempfile.TemporaryDirectory() as td:
-        instance_path = (
-            Path(_INSTANCE_PATH) if _INSTANCE_PATH and Path(_INSTANCE_PATH).is_file() else Path(td) / "instance.json"
+    workdir = Path(tempfile.mkdtemp(prefix="v1_milp_"))
+    instance_path = Path(_INSTANCE_PATH) if _INSTANCE_PATH and Path(_INSTANCE_PATH).is_file() else workdir / "instance.json"
+    if instance_path.parent == workdir:
+        instance_path.write_text(json.dumps(instance))
+    out_path = workdir / "v1_out.json"
+    cmd = [
+        sys.executable,
+        str(helper),
+        "--problem",
+        "stocksim2026",
+        "--instance",
+        str(instance_path),
+        "--output",
+        str(out_path),
+        "--time-limit",
+        str(int(max(1, budget_s))),
+        "--threads",
+        str(threads),
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
         )
-        if instance_path.parent == Path(td):
-            instance_path.write_text(json.dumps(instance))
-        out_path = Path(td) / "v1_out.json"
-        cmd = [
-            sys.executable,
-            str(helper),
-            "--problem",
-            "stocksim2026",
-            "--instance",
-            str(instance_path),
-            "--output",
-            str(out_path),
-            "--time-limit",
-            str(int(max(1, budget_s))),
-        ]
+    except (OSError, ValueError):
+        shutil.rmtree(workdir, ignore_errors=True)
+        return None
+    _V1_CHILD = (proc, out_path, workdir)
+    return _V1_CHILD
+
+
+def _finish_v1_milp(handle, kill_at: float):
+    """Waits for the child until `kill_at` (killing it there), then returns its plan dict or None."""
+    global _V1_CHILD
+    if handle is None:
+        return None
+    proc, out_path, workdir = handle
+    try:
+        proc.wait(timeout=max(0.5, kill_at - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+    finally:
+        _V1_CHILD = None
+    result = None
+    if out_path.is_file():
         try:
-            proc = subprocess.Popen(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
-            )
+            with out_path.open() as file:
+                result = json.load(file)
         except (OSError, ValueError):
-            return None
-        try:
-            proc.wait(timeout=max(0.5, budget_s))
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=1.0)
-            return None
-        if proc.returncode != 0 or not out_path.is_file():
-            return None
-        try:
-            with out_path.open() as handle:
-                return json.load(handle)
-        except (OSError, ValueError):
-            return None
+            result = None
+    shutil.rmtree(workdir, ignore_errors=True)
+    return result
+
+
+def _abandon_v1_milp() -> None:
+    """Kills the child if the foreground solver ended without collecting it."""
+    if _V1_CHILD is not None:
+        with contextlib.suppress(Exception):
+            _finish_v1_milp(_V1_CHILD, time.monotonic())
+
+
+def _improve_with_lns(instance: dict, best: dict, deadline: float, poll=None) -> dict:
+    """Level-band fix-and-optimize on the exact tree MILP (tree_lns.py); keeps `best` if that is not possible.
+
+    `poll` is called between slices; when it returns a cheaper verified plan the search moves to it.
+    """
+    try:
+        from tree_lns import improve
+        from v1_milp import evaluate_tree
+
+        regular, express, cost = improve(
+            instance, best["regular"], best["express"], deadline, evaluate_tree, threads=_HIGHS_THREADS, poll=poll
+        )
+        if cost is not None:
+            return {"regular": regular, "express": express, "objective_value": int(cost)}
+    except Exception:
+        pass
+    return best
 
 
 def solve(instance: dict, time_limit_s: int) -> dict:
-    """Portfolio: the evolved solver first, then the Sub #1 MILP + polish with the time that is left.
+    """The evolved solver and the Sub #1 MILP + polish run at the same time, one CPU each, for the whole limit; the
+    cheaper plan is then improved by fix-and-optimize on the exact tree MILP for the rest of the minute.
 
-    The two win on different instance shapes (each beat the other on one private instance in Sub #1 vs Sub #2)
-    and both recompute their objective exactly, so returning the cheaper verified plan is always safe.
+    The two starters win on different instance shapes (each beat the other on one private instance in Sub #1 vs
+    Sub #2) and both recompute their objective exactly, so returning the cheaper plan is always safe. Running them
+    one after the other with most of the limit (Sub #3) left each below its own earlier score on every private
+    instance, and the evolved solver needs its limit to be the full minute: with a 40 % limit it stops at 40 % of
+    its own working time and lands 3 % higher on a benchmark, which the fix-and-optimize phase cannot recover.
     """
+    global _HIGHS_THREADS
     start = time.monotonic()
     limit = float(time_limit_s)
-    share = 0.47 if limit >= 20.0 else 1.0
-    best = _solve_evolved(instance, int(round(limit * share)) if share < 1.0 else time_limit_s)
-    remaining = start + 0.93 * limit - time.monotonic()
-    if share < 1.0 and remaining > 4.0:
-        candidate = _run_v1_milp(instance, remaining - 0.8)
-        if isinstance(candidate, dict):
-            try:
-                from v1_milp import evaluate_tree
+    hard = start + max(0.8, min(limit - 1.5, 0.93 * limit))
+    portfolio = limit >= 20.0
+    child = _start_v1_milp(instance, hard - 1.5 - start, threads=1) if portfolio else None
+    # Decided once, before the first HiGHS model is solved in this process (see _HIGHS_THREADS).
+    _HIGHS_THREADS = 1 if child is not None else 2
+    child_plan = {"best": None, "done": False}
 
-                cost = evaluate_tree(instance, candidate["regular"], candidate["express"])
-            except Exception:
-                cost = None
-            if cost is not None and cost == candidate.get("objective_value") and cost < best["objective_value"]:
-                best = {"regular": candidate["regular"], "express": candidate["express"], "objective_value": cost}
+    def verified(candidate):
+        """The candidate as a plan dict if the exact evaluator confirms its reported cost, else None."""
+        if not isinstance(candidate, dict):
+            return None
+        try:
+            from v1_milp import evaluate_tree
+
+            cost = evaluate_tree(instance, candidate["regular"], candidate["express"])
+        except Exception:
+            return None
+        if cost is None or cost != candidate.get("objective_value"):
+            return None
+        return {"regular": candidate["regular"], "express": candidate["express"], "objective_value": cost}
+
+    def collect():
+        """(regular, express, cost) of the child once it has exited and the plan is verified; None before that."""
+        if child is None or child_plan["done"] or child[0].poll() is None:
+            return None
+        child_plan["best"] = verified(_finish_v1_milp(child, time.monotonic()))
+        child_plan["done"] = True
+        plan = child_plan["best"]
+        return (plan["regular"], plan["express"], plan["objective_value"]) if plan is not None else None
+
+    try:
+        best = _solve_evolved(instance, time_limit_s)
+        if portfolio:
+            best = _improve_with_lns(instance, best, start + limit - 3.0, poll=collect)
+        if not child_plan["done"]:
+            child_plan["best"] = verified(_finish_v1_milp(child, hard))
+            child_plan["done"] = True
+    finally:
+        _abandon_v1_milp()
+    candidate = child_plan["best"]
+    if candidate is not None and candidate["objective_value"] < best["objective_value"]:
+        return candidate
     return best
 
 
