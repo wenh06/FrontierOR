@@ -14,6 +14,40 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ---
 
+## `stocksim2026`: each MILP gets its moment alone, and a third plan from a climb (commits `a72cab2`, `f6212cd`; not submitted)
+
+- **Commits:** `a72cab2` and `f6212cd` (`stocksim2026` only; everything else is as in Submission #5). `pre-commit` clean; `ruff` reports no new findings (the ones the evolved solver always had remain).
+- **Status:** not submitted. Validated natively with both sandbox threads pinned to one physical core (the contended case, see below) and in Docker (2 vCPU / 4 GB).
+- **Root cause, confirmed natively:** the evolved solver's whole-tree relaxed MILP phase (44 % of what is left, 20.9 s) is what makes it strong on some shapes, and its decisive plan appears between 18.5 s and 20 s of that box: with an 18-s box it is lost (`days8 206,970 -> 213,637`), and so is it whenever anything runs next to it (Submissions #4-#5, the MILP child on the other CPU: `213,637` on `days8`, `263,515` on `days9`). Threads do not matter (alone, 1 and 2 give the same plan); contention does. That is the mechanism behind `large_instance_1`: `1.0069` alone in Submission #2, `0.9656` (the child's plan) whenever the child ran next to it.
+- **The second cliff (`a72cab2` was not safe):** the Sub #1 MILP child finds its decisive plan in a root sub-MIP of HiGHS. With both CPUs to itself that happens 20 s into the solve (22 s on one thread); next to the fix-and-optimize it takes 27-29 s; nothing better follows for 45 s. No option moves the moment (`mip_heuristic_effort` 0 / 0.2 / 0.5, symmetry off: the same; `presolve off`: later and worse). `a72cab2` ran the fix-and-optimize next to the child until the end with a 26-s box, and on `days9` the same code gave `252,946` in one run and `254,805` in the next: the incumbent arrives right at the box's end and HiGHS overruns its limit inside a root round.
+- **Change (`solve.py`, `v1_milp.py`, `tree_lns.py`, new `subtree_lns.py`):**
+  1. The evolved solver runs first in a child with both CPUs (`--evolved-only`; MILP box 21 s, final sweeps capped at 4 s when it has a tree model). The child only starts once it has returned.
+  2. The Sub #1 MILP child gets the 30-s box cap and reports every improving incumbent the moment HiGHS finds it (`on_incumbent` callback): repaired, evaluated and written at once, so the file holds the latest plan whenever the child is stopped.
+  3. The fix-and-optimize steps aside at 0.70 of the limit and lets the MILP run alone until its plan has landed (at the latest at 0.84). On `days9` the plan lands at about 51 s, 3 s before the child is stopped; without stepping aside it is a coin flip.
+  4. A third plan: while the child starts, this process climbs from zero orders with v1's exact +-1 moves (4 s) and polishes the result with the evolved descent (which can now be seeded). It beats both solvers on some shapes: `d10n8 892,223` against `900,033`, `stress_medium 1,289,996` against `1,290,607`.
+  5. 3 and 4 only where the child solves a MILP at all (up to 12,000 node-items). On bigger trees the child climbs for the whole minute itself, its plan is what the descent polishes (`d10n20 -1.2 %`), and the fix-and-optimize keeps its time: level bands up to 8,000 node-items, `subtree_lns.py` above (what happens below a node depends on the rest of the plan only through the state that reaches it, so a subtree is re-planned exactly as a stand-alone instance; 6 s per subtree).
+  6. Fixed: the express-day counter of `tree_lns.py` did not count the root's express day (and put a stray term on column 0). No effect on any plan seen, but the subtree model needs it.
+- **Evidence, both sandbox threads on one physical core, 60 s** ("Sub #5" is its solver in the same lane; "run 2" is the same code run again; `d11n10` and `d9n20` were run once):
+
+| instance | shape | Sub #5 | new | run 2 | where the change comes from |
+| --- | --- | ---: | ---: | ---: | --- |
+| `days8_items8` | T=8, N=8 | 207,428 | **202,385** | 202,385 | evolved plan kept (206,970), bands -2.0 % until 0.70, polish |
+| `days9_items8` | T=9, N=8 | **252,669** | 253,325 | 253,325 | the child's MILP plan (254,299) polished; the bands' one gain here needs 17 s and they get 13 |
+| `d10n8` | T=10, N=8 | 907,627 | **892,223** | 892,223 | the climb (897,106 after its polish), subtrees |
+| `d10n12` | T=10, N=12 | 766,188 | **760,778** | 760,778 | subtrees, polish (as `a72cab2`) |
+| `stress_medium` | T=9, N=12 | 1,290,475 | **1,289,996** | 1,289,996 | the climb |
+| `d9n20` | T=9, N=20 | 791,197 | **784,480** | — | the climb, then subtrees |
+| `d10n20` | T=10, N=20 | 1,648,861 | **1,628,650** | 1,628,902 | descent from the child's climb, -1.2 % |
+| `d11n10` | T=11, N=10 | 2,430,405 | **2,423,331** | — | subtrees |
+| `stress_large` | T=12, N=20 | 8,548,942 | **8,542,110** | 8,542,110 | subtrees |
+| `days6_items8`, `days7_items8` | | 35,614 / 49,029 | same | same | optimal |
+
+Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.1 s), `days6 35,614`, `days7 49,029`, `days8 202,309`, `days9 252,826`, `d10n8 890,155`, `d10n12 757,908`, `stress_medium 1,288,362`, `d10n20 1,626,693`, `d11n10 2,422,745`, `stress_large 8,541,878`.
+
+- **What this cannot promise:** the judge's contention is inferred, not measured. **The child's cliff is narrower than it looks:** its plan lands about 3 s before the child is stopped, which is a margin of about 13 % on the judge's speed; if it does not land, `large_instance_2` falls back to the evolved solver's plan (Submission #2: `0.8383`) and the expected `0.977` becomes `0.85`. The other way round, the climb and the stepping aside cost the fix-and-optimize 13 s wherever the child's MILP runs but is useless: on `days9` that is `253,325` against Submission #5's `252,669` (`+0.26 %`), on `d9n20` and `d10n8` the climb more than pays for it. Expected if the private instances behave like the benchmarks: `large_instance_1` `0.9656 -> ~1.03` (if it is `days8`-like), `large_instance_2` `~0.977` (the child's plan with the descent instead of its own 20 s polish), `large_instance_4` about `+0.003`.
+
+---
+
 ## `wang2019_lmts`: the exact phase of the pipeline in a killable child (in Submission #5)
 
 - **Commit:** `f7436ca` (`wang2019_lmts` only; everything else is as in Submission #4). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
