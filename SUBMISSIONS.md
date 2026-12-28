@@ -9,27 +9,55 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** | Initial 8 handwritten solvers; `nagy2015` (`1.0392`) and `cordeau2006` (`1.0222`) beat Gurobi; dragged down by `hoffman1993` (`0.1587`), `bodur2017` (`0.7517`), `fischetti1998` (`0.8580`). |
 | 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** | All 8/8 solvers upgraded. Big wins: `bodur2017` (`0.7517 → 0.9996`), `fischetti1998` (`0.8580 → 1.0000`), `nagy2015` (`1.0800`). **Regressions:** `wang2019_lmts` (`0.9048 → 0.6170`, `large_2` `1.0000 → 0.2668`), `stocksim2026` (`0.9187 → 0.9016`). `hoffman1993` still broken (`0.1382`; `large_5` partial cover). |
 | 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `completed` | **`0.9915`** | Fixes for the Sub #2 regressions: `hoffman1993` `0.1382 → 1.0000` (both private instances at the reference), `wang2019_lmts` `0.6170 → 0.9173`, `stocksim2026` `0.9016 → 0.9061`; the other five unchanged. |
+| 4 | Testing | 2026-12-28 23:41 | `c57b38e` | `0c912feb-4aae-4b4a-8d0a-6a4371e91a8f` | `completed` | **`0.9919`** | Both portfolios rebuilt and the `hoffman1993` engine race. `stocksim2026` `0.9061 → 0.9343` (`large_2` `0.8933 → 0.9780`); `wang2019_lmts` `0.9173 → 0.8925`: `large_2` `0.9227 → 1.0904` but `large_1` `0.9067 → 0.6559`; the other six problem scores unchanged. |
 
 ---
 
-## Unsubmitted — `hoffman1993` engine race after Submission #3 (candidate for Submission #4)
+## Submission #4 — Testing Stage (`0c912feb-4aae-4b4a-8d0a-6a4371e91a8f`)
+
+- **Submitted:** `2026-12-28 23:41 UTC+8` (`2026-12-28T15:41:22Z`; 1 ahead at upload, the site estimated results in ~3 min). Three submissions left that day.
+- **Commit:** `c57b38e` = Submission #3 + `7e95a70` (`hoffman1993`) + `94e3c81`, `50c489c` (`stocksim2026`) + `8a2518f` (`wang2019_lmts`); the other five solvers are byte-identical to Submission #3. Both change sets are described in the two sections below.
+- **Local Docker verification:** `uv run frontieror test stocksim2026 wang2019_lmts hoffman1993 --docker` 3/3 on the public instances (1.3 s / 1.2 s / 0.7 s of 60 s); the heavy synthetic instances of the three solvers are in the sections below (slowest wall 57.5 s of 60). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
+- **Completed:** `2026-12-28 23:43 UTC+8` (`2026-12-28T15:43:25Z`; two minutes, one submission ahead). **Overall Score: `0.991946`** (Submission #3 `0.991510`, `+0.0004`).
+
+| Problem | Problem Score (Δ vs #3) | Instance | Set | Instance Score | Δ vs #3 | #3 |
+| --- | :---: | --- | :---: | :---: | :---: | :---: |
+| `stocksim2026` | **`0.9343`** (`+0.0282`) | `large_instance_1` | private | `0.9656` | `0` | `0.9656` |
+| | | `large_instance_2` | private | `0.9780` | `+0.0847` | `0.8933` |
+| | | `large_instance_4` | private | `0.8595` | `+0.0001` | `0.8594` |
+| `wang2019_lmts` | **`0.8925`** (`-0.0248`) | `large_instance_1` | private | `0.6559` | `-0.2507` | `0.9067` |
+| | | `large_instance_2` | private | `1.0904` | `+0.1677` | `0.9227` |
+| | | `large_instance_4` | private | `0.9313` | `+0.0088` | `0.9225` |
+| other six | unchanged | | | | `0` | |
+
+The public instances of every problem score `1.0000`; `cordeau2006`, `fischetti1998`, `nagy2015`, `barnhart2000`, `bodur2017` and `hoffman1993` are byte-identical to Submission #3 and scored the same to six decimals.
+
+#### Diagnostic Takeaways
+
+- **`stocksim2026` moved where the fix-and-optimize phase gets time to work**: `large_2` `+9.5 %` of objective, `large_1` and `large_4` unchanged to four decimals. On `large_4` neither starter improves any more within the minute (Submissions #2, #3 and #4 are within `0.001` of each other), so that instance needs a different method, not more time.
+- **`wang2019_lmts` traded one instance for another.** `large_2` went `12 %` below the reference value (`1.0904`), which neither the MIP alone (Sub #1: `1.0000`) nor the Sub #3 flow (`0.9227`) had reached. `large_1` fell to `0.6559` while Sub #1's MIP alone (`0.9203`) and the Sub #3 flow (`0.9067`) both do well there. The most likely mechanism is the one measured on the benchmarks: the pipeline's exact MIP phase overruns its 21 s limit on big models (up to 14 s natively with two free CPUs, more when the machine is slower or loaded), so the pipeline ends late and the warm MIP child is left with too little time to build its model and find anything. On `large_1` the child is evidently what produced the earlier scores. The synthetic set did not contain this shape: there the rebuilt flow was at worst 3 % worse than the Sub #3 flow.
+- **The leaderboard keeps the best completed submission**, so this submission only raised the team score (`0.9915 → 0.9919`); the per-problem scores shown are those of Submission #4.
+
+---
+
+## `hoffman1993` engine race after Submission #3 (in Submission #4)
 
 - **Commit:** `7e95a70` (`hoffman1993` only; the other seven solvers are unchanged from Submission #3)
-- **Status:** not submitted. Submission #3 has since scored `1.0000` on both private `hoffman1993` instances, so this is no longer needed for Testing; it is kept as a robustness gain for instance shapes the private set did not contain. `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
+- **Status:** submitted in Submission #4. Submission #3 had already scored `1.0000` on both private `hoffman1993` instances before this was submitted, so this is a robustness gain for instance shapes the private set did not contain, not a fix for a loss. `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
 - **Method:** no LLM calls and no private-instance data; the evidence is the public leaderboard's per-team category scores plus synthetic instances checked with the official checker.
 
 | Problem | Why Submission #3 is still at risk | Change | Evidence |
 | --- | --- | --- | --- |
-| `hoffman1993` | The leaderboard shows what the private set looks like: 689 teams score exactly `1.0000`, the five weaker zero-shot baselines `0.61–0.68` (one instance at the reference, one at ~`0.24`). With our `large_1` at `0.28–0.32`, **`large_5` is solved by nearly every one-shot solver while both of our versions returned nothing**. Submission #3 runs SCIP alone on residuals up to 30,000 columns, and plain SCIP finds nothing in 57 s on larger moderately constrained instances where two-worker CP-SAT finds the planted optimum within a second. Separately, its SCIP child only reported its cover `0.8 s` before its limit, which is too late as soon as another engine shares the CPUs (`0.4 s` alone, `1.4–1.9 s` contended, killed at `+0.4 s`): the first race attempt lost both dense covers this way. | SCIP keeps the first 25 % of the budget alone (it has the planted cover within `9 s` on every dense instance tried, up to 52,000 columns), then CP-SAT with two workers joins until the deadline; the parent returns the cheapest cover it has verified itself. SCIP is interrupted `2.5 s` before its limit and the parent waits `1.5 s` longer before killing. More workers do not help on two CPUs: `m10000_d15` stays unsolved with 4 and 8, `m30000_d13` takes `21.6 s` with 8 against `6.4 s` with 2. | Docker, 2 CPUs, 60 s: `m10000_d13 → 10,977` (planted optimum; Submission #3 returns a partial selection), `m3000_d2 → 3,416`, `m3000_d5 → 3,310`, `m3000_d15 → 3,366`, `m300_d5 → 413`, `m3000_d13 → 3,454`, all within `56.7 s`. Native regression on the 16 earlier synthetic instances: objectives identical to Submission #3. |
+| `hoffman1993` | The leaderboard shows what the private set looks like: 689 teams score exactly `1.0000`, the five weaker zero-shot baselines `0.61–0.68` (one instance at the reference, one at ~`0.24`). With our `large_1` at `0.28–0.32`, **`large_5` is solved by nearly every one-shot solver while both earlier versions (Submissions #1 and #2) returned nothing**. Submission #3 runs SCIP alone on residuals up to 30,000 columns, and plain SCIP finds nothing in 57 s on larger moderately constrained instances where two-worker CP-SAT finds the planted optimum within a second. Separately, its SCIP child only reported its cover `0.8 s` before its limit, which is too late as soon as another engine shares the CPUs (`0.4 s` alone, `1.4–1.9 s` contended, killed at `+0.4 s`): the first race attempt lost both dense covers this way. | SCIP keeps the first 25 % of the budget alone (it has the planted cover within `9 s` on every dense instance tried, up to 52,000 columns), then CP-SAT with two workers joins until the deadline; the parent returns the cheapest cover it has verified itself. SCIP is interrupted `2.5 s` before its limit and the parent waits `1.5 s` longer before killing. More workers do not help on two CPUs: `m10000_d15` stays unsolved with 4 and 8, `m30000_d13` takes `21.6 s` with 8 against `6.4 s` with 2. | Docker, 2 CPUs, 60 s: `m10000_d13 → 10,977` (planted optimum; Submission #3 returns a partial selection), `m3000_d2 → 3,416`, `m3000_d5 → 3,310`, `m3000_d15 → 3,366`, `m300_d5 → 413`, `m3000_d13 → 3,454`, all within `56.7 s`. Native regression on the 16 earlier synthetic instances: objectives identical to Submission #3. |
 
 **What this cannot promise:** the shape of `large_5` is still unknown. `m10000_d15` (10,000 rows, 1.5 distractor columns per row) is solved by no engine within a minute, and the official checker itself runs out of memory on 30,000-row instances (it builds an `m × n` dense matrix), so such sizes are outside what the site can score. The upside on this problem is `0.138 → 1.0`, i.e. up to `+0.108` overall.
 
 ---
 
-## Unsubmitted — after Submission #3: the two portfolios (candidate for Submission #4)
+## After Submission #3: the two portfolios (in Submission #4)
 
 - **Commits:** `94e3c81`, `8a2518f`, `50c489c` (`stocksim2026` and `wang2019_lmts` only; together with `7e95a70` above this is the whole difference to Submission #3). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
-- **Status:** not submitted. Local Docker runs of every changed solver are feasible within the limit; the per-instance gains below are on synthetic instances, so the online effect on the three private instances of each problem is an extrapolation.
+- **Status:** submitted in Submission #4. Local Docker runs of every changed solver are feasible within the limit; the per-instance gains below are on synthetic instances, so the online effect on the three private instances of each problem is an extrapolation.
 - **Method:** no LLM calls and no private-instance data; the evidence is synthetic instances checked with the official checker, two CPU cores per run (`taskset` natively, `--cpus 2` in Docker).
 
 | Problem | Why Submission #3 loses | Change | Evidence |
