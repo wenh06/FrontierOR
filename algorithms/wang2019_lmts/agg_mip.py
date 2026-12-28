@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import heapq
 import json
+import os
 import time
 from collections import defaultdict
 
@@ -355,12 +356,47 @@ def extract_trips(model: _Model, col_value: list[float], instance: dict) -> list
     return split_and_assign(trip_boardings, int(instance["fleet_size"]), int(instance["capacity"]), routes)
 
 
+class _IncumbentWriter:
+    """Writes each improving MIP solution to `path` the moment it is found.
+
+    The parent kills this process at its deadline, and HiGHS does not always stop in time to write its final
+    result; this way the best plan found so far is always on disk. The file is written to a temporary name and
+    renamed, so the parent never reads a half-written file.
+    """
+
+    def __init__(self, path: str, model: _Model, instance: dict, best: int | None):
+        self.path = path
+        self.model = model
+        self.instance = instance
+        self.best = best
+
+    def __call__(self, event):
+        sol = event.data_out.mip_solution
+        if sol is None or len(sol) != self.model.num_col:
+            return
+        trips = extract_trips(self.model, list(sol), self.instance)
+        obj = eval_trips(self.instance, trips) if trips is not None else None
+        if obj is None or (self.best is not None and obj >= self.best):
+            return
+        self.best = int(obj)
+        tmp = f"{self.path}.tmp"
+        with open(tmp, "w") as file:
+            json.dump({"objective_value": int(obj), "trips": trips, "optimal": False}, file)
+        os.replace(tmp, self.path)
+
+
 def solve(
-    instance: dict, budget_s: float, warm_trips: list[dict] | None = None, heuristic_effort: float = 0.25, threads: int = 2
+    instance: dict,
+    budget_s: float,
+    warm_trips: list[dict] | None = None,
+    heuristic_effort: float = 0.25,
+    threads: int = 2,
+    incumbent_path: str | None = None,
 ) -> dict | None:
     """Runs the MIP within `budget_s` seconds of wall clock.
 
-    Returns verified trips at least as good as the warm start, or None.
+    Returns verified trips at least as good as the warm start, or None. With `incumbent_path`, every improving
+    solution is written there as soon as it is found (see _IncumbentWriter).
     """
     start = time.monotonic()
     model = build_model(instance, deadline=start + 0.35 * budget_s)
@@ -388,6 +424,12 @@ def solve(
             hs.col_value = vec
             h.setSolution(hs)
             warm_obj = eval_trips(instance, warm_trips)
+
+    writer = None
+    if incumbent_path:
+        writer = _IncumbentWriter(incumbent_path, model, instance, warm_obj)
+        h.enableCallbacks()
+        h.cbMipImprovingSolution.subscribe(writer)
 
     h.run()
     info = h.getInfo()
@@ -428,7 +470,7 @@ if __name__ == "__main__":
     if args.warm:
         with open(args.warm) as file:
             warm = json.load(file).get("trips")
-    result = solve(inst, args.time_limit, warm, threads=args.threads)
+    result = solve(inst, args.time_limit, warm, threads=args.threads, incumbent_path=args.output)
     if result is not None:
         with open(args.output, "w") as file:
             json.dump(result, file)

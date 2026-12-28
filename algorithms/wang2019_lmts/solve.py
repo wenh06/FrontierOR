@@ -1290,8 +1290,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-# The MIP child, if any, so that an exception in the solve cannot leave it running.
-_AGG_CHILD = None
+# The MIP children, if any, so that an exception in the solve cannot leave one running.
+_AGG_CHILDREN: list = []
+# HiGHS thread count for every HiGHS instance in this process. HiGHS 1.15 fixes its global executor at the first
+# run() and every later run() with a different count fails at once with kError (no solution, model status
+# "Not Set"), so it must never change within a run.
+_HIGHS_THREADS = 2
 
 
 def _start_agg_mip(instance: dict, warm_trips, budget_s: float, threads: int):
@@ -1301,7 +1305,6 @@ def _start_agg_mip(instance: dict, warm_trips, budget_s: float, threads: int):
     limit; isolating it in a child that the parent kills at the deadline means the worst case is that it
     contributes nothing and the heuristic decides.
     """
-    global _AGG_CHILD
     helper = Path(__file__).resolve().parent / "agg_mip.py"
     if not helper.is_file() or budget_s < 2.5:
         return None
@@ -1335,26 +1338,47 @@ def _start_agg_mip(instance: dict, warm_trips, budget_s: float, threads: int):
     except (OSError, ValueError):
         shutil.rmtree(workdir, ignore_errors=True)
         return None
-    _AGG_CHILD = (proc, out_path, workdir)
-    return _AGG_CHILD
+    handle = (proc, out_path, workdir)
+    _AGG_CHILDREN.append(handle)
+    return handle
 
 
-def _finish_agg_mip(handle, kill_at: float):
-    """Waits for the background MIP until `kill_at` (monotonic clock), then returns its result dict or None."""
-    global _AGG_CHILD
-    if handle is None:
-        return None
-    proc, out_path, workdir = handle
+def _finish_agg_mip(handles, kill_at: float):
+    """Waits for the background MIPs until they have all exited or `kill_at` (monotonic clock), killing the rest there.
+
+    Returns each one's result dict in order (None for a handle that is None or produced nothing). All of them are
+    waited for at the same time: a child that overruns its own limit is killed at the deadline and whatever it
+    has written so far is used.
+    """
+    pending = [h for h in handles if h is not None]
+    results = [None] * len(handles)
     try:
-        proc.wait(timeout=max(0.1, kill_at - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
+        while time.monotonic() < kill_at:
+            for handle in pending[:]:
+                if handle[0].poll() is not None:
+                    pending.remove(handle)
+            if not pending:
+                break
+            time.sleep(0.05)
     finally:
-        _AGG_CHILD = None
+        for handle in pending:
+            _kill_group(handle[0])
+        for handle in pending:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                handle[0].wait(timeout=1.0)
+        for i, handle in enumerate(handles):
+            if handle is None:
+                continue
+            if handle in _AGG_CHILDREN:
+                _AGG_CHILDREN.remove(handle)
+            results[i] = _read_agg_result(handle)
+    return results
+
+
+def _read_agg_result(handle):
+    proc, out_path, workdir = handle
     result = None
-    if proc.returncode == 0 and out_path.is_file():
+    if out_path.is_file():
         try:
             with out_path.open() as file:
                 result = json.load(file)
@@ -1365,10 +1389,10 @@ def _finish_agg_mip(handle, kill_at: float):
 
 
 def _abandon_agg_mip() -> None:
-    """Kills the background MIP if the foreground pipeline ended without collecting it."""
-    if _AGG_CHILD is not None:
+    """Kills the background MIPs if the foreground pipeline ended without collecting them."""
+    if _AGG_CHILDREN:
         with contextlib.suppress(Exception):
-            _finish_agg_mip(_AGG_CHILD, time.monotonic())
+            _finish_agg_mip(list(_AGG_CHILDREN), time.monotonic())
 
 
 def state_from_snapshot(snapshot, M, C, Ww, Wr, L, J, routes, arr_times, arr_cum, total_demand, A_const, route_candidates):
@@ -3350,7 +3374,7 @@ def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard
         except Exception:
             pass
         try:
-            h.setOptionValue("threads", 2)
+            h.setOptionValue("threads", _HIGHS_THREADS)
         except Exception:
             pass
         try:
@@ -3612,10 +3636,12 @@ def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard
 def solve(instance: dict, time_limit_s: int) -> dict:
     t0 = time.monotonic()
     T = float(time_limit_s)
-    # The heuristic pipeline gets the first 55% of the limit on its own; the aggregate MIP child then takes
-    # what is left up to `hard`. Each phase therefore runs uncontended with the sandbox's two CPUs.
+    # The heuristic pipeline runs with both CPUs for as long as it needs (its exact MIP phase included), and the
+    # Sub #1 aggregate time-expanded MIP then takes whatever is left, warm-started from the pipeline's trips.
+    # Sub #3 gave the pipeline 55 % of the minute; with the whole minute its exact phase gets 21 s instead of 13
+    # and its final plan is 0-11 % cheaper on every benchmark but two, where the MIP child makes up for it.
     hard = t0 + max(0.8, min(T - 1.5, T * 0.88))
-    Tf = T * (0.55 if T >= 20.0 else 1.0)
+    Tf = T
     if Tf >= 5.0:
         budget = max(0.8, min(Tf - 1.5, Tf * 0.88))
     else:
@@ -3910,7 +3936,9 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                 if new_snap is not None and new_obj is not None and new_obj < best_obj:
                     consider_snapshot(new_snap, validate=False)
 
-        # Exact MIP phase (warm-started from the best heuristic).
+        # Exact MIP phase (warm-started from the best heuristic). HiGHS honours its time limit only between root
+        # cut rounds, and one LP re-solve of a big model takes 10-15 s: this phase can end about 15 s after its
+        # limit (35 s into the minute at worst on a benchmark), which the rest of the minute still absorbs.
         proved_optimal = False
         if mip_ctx is not None and time.monotonic() < deadline - 0.30:
             now = time.monotonic()
@@ -3998,23 +4026,18 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                 best_sol = sol
                 break
 
-        # Portfolio: the Sub #1 aggregate time-expanded MIP takes whatever time the heuristic pipeline left, alone
-        # on both CPUs and warm-started from its result. It is exact on models HiGHS can root-solve in time, where
-        # the heuristics alone were up to 70% off online (Sub #1 vs Sub #2 on large_1/large_2); on huge models it
-        # returns nothing. The child is killed just before `hard`; its trips are re-verified here, and the cheaper
-        # of the two verified solutions wins.
-        agg_result = None
-        agg_obj = None
-        if hard - time.monotonic() > 2.5:
-            child = _start_agg_mip(instance, best_sol["trips"] if best_sol else None, hard - 1.5 - time.monotonic(), threads=2)
-            result = _finish_agg_mip(child, hard - 0.8)
+        # The MIP child starts from the pipeline's trips and runs until the deadline; its plan is re-verified
+        # here, and the cheaper of the two verified solutions wins.
+        handles = []
+        if best_sol is not None and best_sol["trips"]:
+            left = hard - time.monotonic()
+            if left >= 6.0:
+                handles.append(_start_agg_mip(instance, best_sol["trips"], left - 1.5, threads=2))
+        for result in _finish_agg_mip(handles, hard - 0.8):
             if isinstance(result, dict) and isinstance(result.get("trips"), list):
                 agg_obj = _verify_trips_cost(instance, result["trips"])
-                if agg_obj is not None:
-                    agg_result = result
-
-        if agg_result is not None and (best_sol is None or agg_obj < best_sol["objective_value"]):
-            return {"objective_value": int(agg_obj), "trips": agg_result["trips"]}
+                if agg_obj is not None and (best_sol is None or agg_obj < best_sol["objective_value"]):
+                    best_sol = {"objective_value": int(agg_obj), "trips": result["trips"]}
         if best_sol is not None:
             return best_sol
 
