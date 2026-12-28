@@ -7,15 +7,16 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | # | Stage / Round | Submitted (UTC+8) | Commit | Submission ID | Status | Overall Score | Notes |
 | --- | --- | --- | --- | --- | --- | :---: | --- |
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** | Initial 8 handwritten solvers; `nagy2015` (`1.0392`) and `cordeau2006` (`1.0222`) beat Gurobi; dragged down by `hoffman1993` (`0.1587`), `bodur2017` (`0.7517`), `fischetti1998` (`0.8580`). |
-| 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `queued` | _pending_ | All 8/8 solvers upgraded via multi-stage agent evolution + surgical OR fixes (`fischetti1998` B&C `1.000`, `bodur2017` Benders `~0.999`, `hoffman1993` LP+RC+LNS). Docker `12/12` passed, `117.5 KB` zip. |
+| 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** | All 8/8 solvers upgraded. Big wins: `bodur2017` (`0.7517 → 0.9996`), `fischetti1998` (`0.8580 → 1.0000`), `nagy2015` (`1.0800`). **Regressions:** `wang2019_lmts` (`0.9048 → 0.6170`, `large_2` `1.0000 → 0.2668`), `stocksim2026` (`0.9187 → 0.9016`). `hoffman1993` still broken (`0.1382`; `large_5` partial cover). |
 
 ---
 
 ## Submission #2 — Testing Stage (`36e529dc-f55a-4b67-b375-653677449ec5`)
 
-- **Submitted:** `2026-12-27 17:09 UTC+8`
+- **Submitted:** `2026-12-27 17:09 UTC+8` (`2026-12-27T09:10:37Z` server-side; `347` ahead at upload)
+- **Completed:** `2026-12-28 05:31 UTC+8` (`2026-12-27T21:31:33Z`, ~12.4h total queue + run)
 - **Commit:** `741a22e` (includes `65d32aa` for `wang2019_lmts` and `1894f43` for `agent/`)
-- **Status:** `queued` (`347` ahead at upload; quota remaining: `3 / 4` before `2026-12-28 13:00 UTC+8`)
+- **Overall Score:** **`0.845677`** (Sub #1: `0.831265`, **`+0.0144`**)
 - **Archive:** `117.5 KB` compressed (`python-3.14`, no extra PyPI requirements)
 
 ### Local Docker Verification (`uv run frontieror test --docker`, 2 vCPU / 4 GB RAM)
@@ -33,7 +34,43 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ### Online Results
 
-_Pending evaluation._
+Completed with an overall score of **`0.845677`**. Problem score = mean over **private** instances; `Δ` is against the same instance in Sub #1.
+
+| Problem | Problem Score (Δ) | Instance | Set | Instance Score | Δ | Error |
+| --- | :---: | --- | :---: | :---: | :---: | --- |
+| `nagy2015` | **`1.0800`** (`+0.0408`) | `large_instance_1` | public | `1.0659` | `+0.0329` | — |
+| | | `large_instance_2` | private | **`1.1138`** | `+0.0519` | — |
+| | | `large_instance_5` | private | `1.0463` | `+0.0298` | — |
+| `cordeau2006` | **`1.0303`** (`+0.0081`) | `large_instance_1` | private | `1.0459` | `+0.0130` | — |
+| | | `large_instance_2` | private | `1.0147` | `+0.0032` | — |
+| | | `large_instance_3` | public | `1.0000` | `0` | — |
+| `barnhart2000` | **`0.9988`** (`+0.0020`) | `large_instance_1` | private | `0.9988` | `+0.0020` | — |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `stocksim2026` | **`0.9016`** (`-0.0171`) | `large_instance_1` | private | **`1.0069`** | `+0.0413` | — |
+| | | `large_instance_2` | private | `0.8383` | `-0.1468` | — |
+| | | `large_instance_4` | private | `0.8594` | `+0.0540` | — |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `wang2019_lmts` | **`0.6170`** (`-0.2878`) | `large_instance_1` | private | `0.6559` | `-0.2644` | — |
+| | | `large_instance_2` | private | **`0.2668`** | `-0.7332` | — |
+| | | `large_instance_4` | private | `0.9281` | `+0.1339` | — |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| `fischetti1998` | **`1.0000`** (`+0.1420`) | `large_instance_1` | public | `1.0000` | `+0.1312` | — |
+| | | `large_instance_2` | private | `1.0000` | `+0.1613` | — |
+| | | `large_instance_3` | private | `1.0000` | `+0.1227` | — |
+| `bodur2017` | **`0.9996`** (`+0.2479`) | `large_instance_1` | public | `0.9983` | `+0.1347` | — |
+| | | `large_instance_2` | private | **`1.0036`** | `+0.0197` | — |
+| | | `large_instance_5` | private | `0.9956` | `+0.4761` | — |
+| `hoffman1993` | **`0.1382`** (`-0.0205`) | `large_instance_1` | private | `0.2764` | `-0.0410` | — |
+| | | `large_instance_5` | private | **`0.0000`** | `0` | `Infeasible: Flight leg 0 is not covered: covered 0.0000 times instead of exactly 1; ...` (partial cover) |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+
+### Diagnostic Takeaways
+
+1. **Net `+0.0144` is driven by three upgrades:** `bodur2017` (`+0.2479`, the Benders fix lifted `large_5` `0.5195 → 0.9956`), `fischetti1998` (`+0.1420`, all three instances at the exact optimum) and `nagy2015` (`+0.0408`). `cordeau2006` and `barnhart2000` held or nudged up.
+2. **`wang2019_lmts` regressed hard (`-0.2878`):** the evolved Treap-ALNS + event-MIP solver (`65d32aa`, candidate `c03`) fell to `0.6559` on `large_1` and `0.2668` on `large_2` (Sub #1: `0.9203` / `1.0000`) while improving `large_4` (`0.7942 → 0.9281`). A `0.27` ratio is what a bare constructive solution scores, so the improvement phase most likely never engaged on those instance shapes. This alone costs `-0.036` overall versus Sub #1 and is the largest fixable drag.
+3. **`hoffman1993` is still broken (`0.1382`):** `large_5` now returns a *partial* cover (many flight legs covered `0.0000` times) instead of Sub #1's empty witness, so the output path changed but coverage is still not guaranteed; `large_1` slipped (`0.3174 → 0.2764`). Fixing it is worth up to `+0.108` overall.
+4. **`stocksim2026` is mixed (`-0.0171`):** `evolve_r1` (`c04`) gained on `large_1` (`+0.0413`) and `large_4` (`+0.0540`) but lost `0.1468` on `large_2`.
+5. **Headroom:** taking the better of Sub #1 / Sub #2 per problem gives `0.8864`; with `hoffman1993` at `~1.0` the Testing set is worth `~0.99`.
 
 ---
 

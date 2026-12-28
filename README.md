@@ -164,7 +164,7 @@ Full per-problem and per-instance breakdowns are maintained in [SUBMISSIONS.md](
 | # | Stage | Date (UTC+8) | Commit | Submission ID | Status | Score |
 | --- | --- | --- | --- | --- | --- | :---: |
 | 1 | Testing | 2026-12-27 08:53 | `3562ff7` | `7d5edf82-9f81-45cd-998b-810615e238c7` | `completed` | **`0.8313`** |
-| 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `queued` | _pending_ |
+| 2 | Testing | 2026-12-27 17:09 | `741a22e` | `36e529dc-f55a-4b67-b375-653677449ec5` | `completed` | **`0.8457`** |
 
 :point_right: [Back to TOC](#frontieror)
 
