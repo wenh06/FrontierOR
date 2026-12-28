@@ -13,6 +13,17 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ---
 
+## Unsubmitted — `wang2019_lmts`: the exact phase of the pipeline in a killable child (candidate for Submission #5)
+
+- **Commit:** `f7436ca` (`wang2019_lmts` only; everything else is as in Submission #4). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
+- **Status:** not submitted. This is the fix for the `large_1` regression of Submission #4; whether it keeps that submission's `large_2` gain is the open question, since the two depend on the same seconds of the minute.
+- **Root cause, confirmed natively:** HiGHS checks its time limit only between root cut rounds and nothing inside a round is interrupted. The interrupt callbacks do not fire inside a round either: with a 21 s limit the solve ended at 36.8 s and the first callback came at that same point; `mip_pool_soft_limit` and `mip_detect_symmetry` change nothing. On a 12-core machine the phase ran 0-14 s past its limit; on the slower sandbox CPUs the MIP child after it was left with too little time on `large_1`, where the child is what had produced `0.9067` (Submission #3, 18 s of child).
+- **Change:** the pipeline's exact phase now solves in a forked child that writes every improving solution to a file the moment it is found; the parent kills it at `min(limit + 8 s, deadline - 42 % of the budget)` and uses the best solution so far, so the MIP child always keeps 19-27 s. Without `fork`, or when no file can be created, the phase is solved in-process as before; the in-process fallback re-solve is capped at 3 s.
+- **Evidence:** Docker, 2 CPUs, 60 s: `A2 17,969` in 52.8 s, `B1 8,241`, `C1 26,124`, `S4 21,193`, `F1 53,322`, `S1 3,169` (Submission #4's version on the same six: `17,745`, `9,3xx`, `26,221`, `21,680`, `54,090`, `3,169`). Natively on the fourteen benchmarks the phase ends at 25-32 s where it ran to 35-37 s before and the child gets 19-27 s; the fourteen final objectives are within the pipeline's run-to-run spread of Submission #4's version (sum of ratios to the best known 14.74 against 14.50, driven by `A2`, which improves most in exactly the cut round that is now cut off).
+- **What this cannot promise:** `A2` on the benchmarks loses 2-14 % when the cut round is cut off at 32 s instead of running to 35-37 s; `large_2` may behave the same way and fall back towards `0.92`. The leaderboard keeps the best submission, so the team score cannot fall below `0.9919`, but a Submission #5 that is better on `large_1` and worse on `large_2` would be a wash and is not worth a slot.
+
+---
+
 ## Submission #4 — Testing Stage (`0c912feb-4aae-4b4a-8d0a-6a4371e91a8f`)
 
 - **Submitted:** `2026-12-28 23:41 UTC+8` (`2026-12-28T15:41:22Z`; 1 ahead at upload, the site estimated results in ~3 min). Three submissions left that day.
