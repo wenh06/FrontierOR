@@ -1,5 +1,13 @@
+import contextlib
+import json
 import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -183,7 +191,8 @@ def _solve_highs(mb, time_budget):
         return None
 
 
-def solve(instance: dict, time_limit_s: int) -> dict:
+def _solve_evolved(instance: dict, time_limit_s: int) -> dict:
+    """Evolved coordinate-descent + HiGHS MIP solver (the Sub #2 algorithm)."""
     t0 = time.monotonic()
     tl = float(time_limit_s)
     budget = max(0.8, min(tl - 1.5, 0.88 * tl))
@@ -2240,9 +2249,88 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     }
 
 
+# Path of the instance file when run from the command line; lets the v1_milp child reuse it instead of a copy.
+_INSTANCE_PATH = None
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _run_v1_milp(instance: dict, budget_s: float):
+    """Runs v1_milp.py (the Sub #1 MILP + coordinate polish) in a child that is killed at the deadline."""
+    helper = Path(__file__).resolve().parent / "v1_milp.py"
+    if not helper.is_file():
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        instance_path = (
+            Path(_INSTANCE_PATH) if _INSTANCE_PATH and Path(_INSTANCE_PATH).is_file() else Path(td) / "instance.json"
+        )
+        if instance_path.parent == Path(td):
+            instance_path.write_text(json.dumps(instance))
+        out_path = Path(td) / "v1_out.json"
+        cmd = [
+            sys.executable,
+            str(helper),
+            "--problem",
+            "stocksim2026",
+            "--instance",
+            str(instance_path),
+            "--output",
+            str(out_path),
+            "--time-limit",
+            str(int(max(1, budget_s))),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+            )
+        except (OSError, ValueError):
+            return None
+        try:
+            proc.wait(timeout=max(0.5, budget_s))
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+            return None
+        if proc.returncode != 0 or not out_path.is_file():
+            return None
+        try:
+            with out_path.open() as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return None
+
+
+def solve(instance: dict, time_limit_s: int) -> dict:
+    """Portfolio: the evolved solver first, then the Sub #1 MILP + polish with the time that is left.
+
+    The two win on different instance shapes (each beat the other on one private instance in Sub #1 vs Sub #2)
+    and both recompute their objective exactly, so returning the cheaper verified plan is always safe.
+    """
+    start = time.monotonic()
+    limit = float(time_limit_s)
+    share = 0.47 if limit >= 20.0 else 1.0
+    best = _solve_evolved(instance, int(round(limit * share)) if share < 1.0 else time_limit_s)
+    remaining = start + 0.93 * limit - time.monotonic()
+    if share < 1.0 and remaining > 4.0:
+        candidate = _run_v1_milp(instance, remaining - 0.8)
+        if isinstance(candidate, dict):
+            try:
+                from v1_milp import evaluate_tree
+
+                cost = evaluate_tree(instance, candidate["regular"], candidate["express"])
+            except Exception:
+                cost = None
+            if cost is not None and cost == candidate.get("objective_value") and cost < best["objective_value"]:
+                best = {"regular": candidate["regular"], "express": candidate["express"], "objective_value": cost}
+    return best
+
+
 if __name__ == "__main__":
     import argparse
-    import json
 
     def _plain(value):
         if hasattr(value, "tolist"):  # numpy arrays and scalars
@@ -2254,6 +2342,7 @@ if __name__ == "__main__":
         parser.add_argument(name, required=True)
     args = parser.parse_args()
 
+    _INSTANCE_PATH = args.instance
     with open(args.instance) as file:
         instance = json.load(file)
 
