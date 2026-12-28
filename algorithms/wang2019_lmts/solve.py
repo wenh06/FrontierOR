@@ -1,9 +1,17 @@
 import bisect
+import contextlib
 import heapq
+import json
 import math
+import os
 import random
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -1214,6 +1222,153 @@ def materialize_verified(snapshot, M, C, Ww, Wr, L, J, routes, arr_times, arr_cu
         return None
 
     return {"objective_value": objective, "trips": out_trips}
+
+
+def _verify_trips_cost(instance: dict, trips: list) -> int | None:
+    """Independent replay of the checker on a plain trips list: the exact cost, or None if infeasible."""
+    arrivals = instance["arrivals"]
+    J = len(arrivals[0]["counts"])
+    M = int(instance["fleet_size"])
+    C = int(instance["capacity"])
+    L = int(instance["last_departure"])
+    routes = instance["routes"]
+
+    delta_by_t: dict[int, list[int]] = {}
+    for rec in arrivals:
+        t = int(rec["time"])
+        row = delta_by_t.get(t)
+        if row is None:
+            row = [0] * J
+            delta_by_t[t] = row
+        for j, c in enumerate(rec["counts"]):
+            row[j] += int(c)
+    if not isinstance(trips, list):
+        return None
+    busy: list[list[tuple[int, int]]] = [[] for _ in range(M)]
+    riding = 0
+    for tr in trips:
+        try:
+            v = int(tr["vehicle"])
+            t = int(tr["departure"])
+            k = int(tr["route"])
+            board = [int(q) for q in tr["board"]]
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (0 <= v < M and 0 <= t <= L and 0 <= k < len(routes)):
+            return None
+        route = routes[k]
+        if len(board) != len(route["stops"]) or any(q < 0 for q in board) or not (1 <= sum(board) <= C):
+            return None
+        busy[v].append((t, t + int(route["duration"])))
+        row = delta_by_t.setdefault(t, [0] * J)
+        for d, mins, q in zip(route["stops"], route["ride_times"], board, strict=True):
+            row[int(d)] -= q
+            riding += int(mins) * q
+    for sched in busy:
+        avail = 0
+        for dep, fin in sorted(sched):
+            if dep < avail:
+                return None
+            avail = fin
+    queue = [0] * J
+    waiting = 0
+    prev = 0
+    for t in sorted(delta_by_t):
+        waiting += sum(queue) * (t - prev)
+        for j, ch in enumerate(delta_by_t[t]):
+            queue[j] += ch
+            if queue[j] < 0:
+                return None
+        prev = t
+    if any(queue):
+        return None
+    return int(instance["wait_weight"]) * waiting + int(instance["ride_weight"]) * riding
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+# The MIP child, if any, so that an exception in the solve cannot leave it running.
+_AGG_CHILD = None
+
+
+def _start_agg_mip(instance: dict, warm_trips, budget_s: float, threads: int):
+    """Launches agg_mip.py (the Sub #1 aggregate time-expanded MIP) in a child process and returns a handle.
+
+    HiGHS cannot be interrupted inside presolve or the root LP, so on big models it overruns its own time
+    limit; isolating it in a child that the parent kills at the deadline means the worst case is that it
+    contributes nothing and the heuristic decides.
+    """
+    global _AGG_CHILD
+    helper = Path(__file__).resolve().parent / "agg_mip.py"
+    if not helper.is_file() or budget_s < 2.5:
+        return None
+    workdir = Path(tempfile.mkdtemp(prefix="agg_mip_"))
+    instance_path = Path(_INSTANCE_PATH) if _INSTANCE_PATH and Path(_INSTANCE_PATH).is_file() else workdir / "instance.json"
+    if instance_path.parent == workdir:
+        instance_path.write_text(json.dumps(instance))
+    out_path = workdir / "agg_out.json"
+    cmd = [
+        sys.executable,
+        str(helper),
+        "--instance",
+        str(instance_path),
+        "--output",
+        str(out_path),
+        "--time-limit",
+        f"{max(0.5, budget_s - 1.0):.3f}",
+        "--threads",
+        str(threads),
+        "--memory-gb",
+        "2.0",
+    ]
+    if warm_trips:
+        warm_path = workdir / "agg_warm.json"
+        warm_path.write_text(json.dumps({"trips": warm_trips}))
+        cmd += ["--warm", str(warm_path)]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+        )
+    except (OSError, ValueError):
+        shutil.rmtree(workdir, ignore_errors=True)
+        return None
+    _AGG_CHILD = (proc, out_path, workdir)
+    return _AGG_CHILD
+
+
+def _finish_agg_mip(handle, kill_at: float):
+    """Waits for the background MIP until `kill_at` (monotonic clock), then returns its result dict or None."""
+    global _AGG_CHILD
+    if handle is None:
+        return None
+    proc, out_path, workdir = handle
+    try:
+        proc.wait(timeout=max(0.1, kill_at - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+    finally:
+        _AGG_CHILD = None
+    result = None
+    if proc.returncode == 0 and out_path.is_file():
+        try:
+            with out_path.open() as file:
+                result = json.load(file)
+        except (OSError, ValueError):
+            result = None
+    shutil.rmtree(workdir, ignore_errors=True)
+    return result
+
+
+def _abandon_agg_mip() -> None:
+    """Kills the background MIP if the foreground pipeline ended without collecting it."""
+    if _AGG_CHILD is not None:
+        with contextlib.suppress(Exception):
+            _finish_agg_mip(_AGG_CHILD, time.monotonic())
 
 
 def state_from_snapshot(snapshot, M, C, Ww, Wr, L, J, routes, arr_times, arr_cum, total_demand, A_const, route_candidates):
@@ -3457,10 +3612,14 @@ def solve_mip(ctx, routes, M, C, Ww, Wr, L, snapshot, best_obj, time_limit, hard
 def solve(instance: dict, time_limit_s: int) -> dict:
     t0 = time.monotonic()
     T = float(time_limit_s)
-    if T >= 5.0:
-        budget = max(0.8, min(T - 1.5, T * 0.88))
+    # The heuristic pipeline gets the first 55% of the limit on its own; the aggregate MIP child then takes
+    # what is left up to `hard`. Each phase therefore runs uncontended with the sandbox's two CPUs.
+    hard = t0 + max(0.8, min(T - 1.5, T * 0.88))
+    Tf = T * (0.55 if T >= 20.0 else 1.0)
+    if Tf >= 5.0:
+        budget = max(0.8, min(Tf - 1.5, Tf * 0.88))
     else:
-        budget = max(0.05, min(T * 0.75, T - 0.05))
+        budget = max(0.05, min(Tf * 0.75, Tf - 0.05))
     deadline = t0 + budget
 
     def empty_solution():
@@ -3825,6 +3984,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
             candidates.append(snap)
 
         seen_ids = set()
+        best_sol = None
         for snap in candidates:
             ident = id(snap)
             if ident in seen_ids:
@@ -3832,10 +3992,31 @@ def solve(instance: dict, time_limit_s: int) -> dict:
             seen_ids.add(ident)
             try:
                 sol = materialize_verified(snap, M, C, Ww, Wr, L, J, routes, arr_times, arr_cum, total_demand, A_const)
-                if sol is not None:
-                    return sol
             except Exception:
                 continue
+            if sol is not None:
+                best_sol = sol
+                break
+
+        # Portfolio: the Sub #1 aggregate time-expanded MIP takes whatever time the heuristic pipeline left, alone
+        # on both CPUs and warm-started from its result. It is exact on models HiGHS can root-solve in time, where
+        # the heuristics alone were up to 70% off online (Sub #1 vs Sub #2 on large_1/large_2); on huge models it
+        # returns nothing. The child is killed just before `hard`; its trips are re-verified here, and the cheaper
+        # of the two verified solutions wins.
+        agg_result = None
+        agg_obj = None
+        if hard - time.monotonic() > 2.5:
+            child = _start_agg_mip(instance, best_sol["trips"] if best_sol else None, hard - 1.5 - time.monotonic(), threads=2)
+            result = _finish_agg_mip(child, hard - 0.8)
+            if isinstance(result, dict) and isinstance(result.get("trips"), list):
+                agg_obj = _verify_trips_cost(instance, result["trips"])
+                if agg_obj is not None:
+                    agg_result = result
+
+        if agg_result is not None and (best_sol is None or agg_obj < best_sol["objective_value"]):
+            return {"objective_value": int(agg_obj), "trips": agg_result["trips"]}
+        if best_sol is not None:
+            return best_sol
 
         return empty_solution()
 
@@ -3843,14 +4024,18 @@ def solve(instance: dict, time_limit_s: int) -> dict:
         return solve_inner()
     except Exception:
         return empty_solution()
+    finally:
+        _abandon_agg_mip()
 
 
 # Arrival-array handoff used only by the internal MIP routine.
 _MIP_ARR_TIMES_CACHE = None
 
+# Path of the instance file when run from the command line; lets the agg_mip child reuse it instead of a copy.
+_INSTANCE_PATH = None
+
 if __name__ == "__main__":
     import argparse
-    import json
 
     def _plain(value):
         if hasattr(value, "tolist"):  # numpy arrays and scalars
@@ -3862,6 +4047,7 @@ if __name__ == "__main__":
         parser.add_argument(name, required=True)
     args = parser.parse_args()
 
+    _INSTANCE_PATH = args.instance
     with open(args.instance) as file:
         instance = json.load(file)
 
