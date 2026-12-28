@@ -158,9 +158,13 @@ def evaluate_tree(d: dict, regular: list[list[int]], express: list[list[int]]) -
 
 
 def _solve_milp(
-    d: dict, time_budget: float, strict_fifo: bool, threads: int = 2
+    d: dict, time_budget: float, strict_fifo: bool, threads: int = 2, on_incumbent=None
 ) -> tuple[list[list[int]], list[list[int]]] | None:
-    """Build and solve exact (or relaxed-FIFO) MILP in HiGHS."""
+    """Build and solve exact (or relaxed-FIFO) MILP in HiGHS.
+
+    `on_incumbent(regular, express)`, if given, sees every improving solution the moment HiGHS finds it: a caller that
+    is killed before `run()` returns (HiGHS overruns its limit inside a root cut round) still has the solution.
+    """
     T = int(d["days"])
     items = d["items"]
     suppliers = d["suppliers"]
@@ -414,6 +418,22 @@ def _solve_milp(
     lp.integrality_ = [highspy.HighsVarType.kInteger if is_i else highspy.HighsVarType.kContinuous for is_i in col_int]
 
     h.passModel(lp)
+
+    def _report(kind, message, out, data_in, user) -> None:
+        if kind != highspy.cb.HighsCallbackType.kCallbackMipImprovingSolution:
+            return
+        try:
+            cv = out.mip_solution
+            on_incumbent(
+                [[round(cv[q_var[node][j]]) for j in range(n)] for node in range(B)],
+                [[round(cv[e_var[node][j]]) for j in range(n)] for node in range(B)],
+            )
+        except Exception:
+            pass  # the solution is handed over again when run() returns
+
+    if on_incumbent is not None:
+        h.setCallback(_report, None)
+        h.startCallback(highspy.cb.HighsCallbackType.kCallbackMipImprovingSolution)
     h.run()
 
     info = h.getInfo()
@@ -540,7 +560,7 @@ def _plan(regular, express, cost) -> dict:
 
 
 def solve(instance: dict, time_limit_s: int, threads: int = 2, progress=None) -> dict:
-    """`progress` is called with the best plan so far after each MILP stage and during the polish."""
+    """`progress` is called with the best plan so far for every incumbent of a MILP and after each stage."""
     start = time.monotonic()
     deadline = start + max(1.0, float(time_limit_s) - 3.5)
 
@@ -558,28 +578,35 @@ def solve(instance: dict, time_limit_s: int, threads: int = 2, progress=None) ->
     size_metric = B * n * max_H
     rem = deadline - time.monotonic()
 
+    def accept(cand_r, cand_e, repair: bool) -> None:
+        """Keeps the candidate if it verifies and is cheaper than the best plan; reports it then."""
+        nonlocal best_reg, best_exp, best_cost
+        if repair:
+            cand_r, cand_e = _repair_cold_capacity(instance, cand_r, cand_e)
+        c = evaluate_tree(instance, cand_r, cand_e)
+        if c is not None and c < best_cost:
+            best_reg, best_exp, best_cost = cand_r, cand_e, c
+            if progress is not None:
+                progress(_plan(best_reg, best_exp, best_cost))
+
+    def reporter(repair: bool):
+        """The incumbent hook of a MILP stage, or None when nobody listens."""
+        if progress is None:
+            return None
+        return lambda cand_r, cand_e: accept(cand_r, cand_e, repair)
+
     # 1. Exact strict-FIFO MILP for small/medium trees
     if size_metric <= 5000 and rem > 1.0:
-        res = _solve_milp(instance, min(rem * 0.80, 42.0), strict_fifo=True, threads=threads)
+        res = _solve_milp(instance, min(rem * 0.80, 42.0), strict_fifo=True, threads=threads, on_incumbent=reporter(False))
         if res is not None:
-            cand_r, cand_e = res
-            c = evaluate_tree(instance, cand_r, cand_e)
-            if c is not None and c < best_cost:
-                best_reg, best_exp, best_cost = cand_r, cand_e, c
-                if progress is not None:
-                    progress(_plan(best_reg, best_exp, best_cost))
+            accept(res[0], res[1], repair=False)
 
     # 2. If large tree (or strict MILP didn't beat baseline), try relaxed MILP + strict-FIFO repair
     rem = deadline - time.monotonic()
     if (size_metric > 5000 or best_cost == base_cost) and B * n <= 12_000 and rem > 1.5:
-        res = _solve_milp(instance, min(rem * 0.65, 30.0), strict_fifo=False, threads=threads)
+        res = _solve_milp(instance, min(rem * 0.65, 30.0), strict_fifo=False, threads=threads, on_incumbent=reporter(True))
         if res is not None:
-            cand_r, cand_e = _repair_cold_capacity(instance, res[0], res[1])
-            c = evaluate_tree(instance, cand_r, cand_e)
-            if c is not None and c < best_cost:
-                best_reg, best_exp, best_cost = cand_r, cand_e, c
-                if progress is not None:
-                    progress(_plan(best_reg, best_exp, best_cost))
+            accept(res[0], res[1], repair=True)
 
     # 3. Coordinate polish if time remains and not tiny proven-optimal
     rem = deadline - time.monotonic()
