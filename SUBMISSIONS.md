@@ -12,6 +12,20 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ---
 
+## Unsubmitted — `hoffman1993` engine race after Submission #3 (candidate for Submission #4)
+
+- **Commit:** `7e95a70` (`hoffman1993` only; the other seven solvers are unchanged from Submission #3)
+- **Status:** not submitted; waiting for the user's go-ahead. `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
+- **Method:** no LLM calls and no private-instance data; the evidence is the public leaderboard's per-team category scores plus synthetic instances checked with the official checker.
+
+| Problem | Why Submission #3 is still at risk | Change | Evidence |
+| --- | --- | --- | --- |
+| `hoffman1993` | The leaderboard shows what the private set looks like: 689 teams score exactly `1.0000`, the five weaker zero-shot baselines `0.61–0.68` (one instance at the reference, one at ~`0.24`). With our `large_1` at `0.28–0.32`, **`large_5` is solved by nearly every one-shot solver while both of our versions returned nothing**. Submission #3 runs SCIP alone on residuals up to 30,000 columns, and plain SCIP finds nothing in 57 s on larger moderately constrained instances where two-worker CP-SAT finds the planted optimum within a second. Separately, its SCIP child only reported its cover `0.8 s` before its limit, which is too late as soon as another engine shares the CPUs (`0.4 s` alone, `1.4–1.9 s` contended, killed at `+0.4 s`): the first race attempt lost both dense covers this way. | SCIP keeps the first 25 % of the budget alone (it has the planted cover within `9 s` on every dense instance tried, up to 52,000 columns), then CP-SAT with two workers joins until the deadline; the parent returns the cheapest cover it has verified itself. SCIP is interrupted `2.5 s` before its limit and the parent waits `1.5 s` longer before killing. More workers do not help on two CPUs: `m10000_d15` stays unsolved with 4 and 8, `m30000_d13` takes `21.6 s` with 8 against `6.4 s` with 2. | Docker, 2 CPUs, 60 s: `m10000_d13 → 10,977` (planted optimum; Submission #3 returns a partial selection), `m3000_d2 → 3,416`, `m3000_d5 → 3,310`, `m3000_d15 → 3,366`, `m300_d5 → 413`, `m3000_d13 → 3,454`, all within `56.7 s`. Native regression on the 16 earlier synthetic instances: objectives identical to Submission #3. |
+
+**What this cannot promise:** the shape of `large_5` is still unknown. `m10000_d15` (10,000 rows, 1.5 distractor columns per row) is solved by no engine within a minute, and the official checker itself runs out of memory on 30,000-row instances (it builds an `m × n` dense matrix), so such sizes are outside what the site can score. The upside on this problem is `0.138 → 1.0`, i.e. up to `+0.108` overall.
+
+---
+
 ## Submission #3 — Testing Stage (`251e9aa4-4953-4fcf-80f6-164db352292e`)
 
 - **Submitted:** `2026-12-28 14:11 UTC+8` (`2026-12-28T06:11:31Z` server-side; `461` ahead at upload, the site estimated ~3,295 min to results)
@@ -32,6 +46,21 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 ### Online Results
 
 _Pending. Testing is unranked and closes `2026-12-30 12:59 UTC+8`; if the ~55 h queue estimate holds, this result lands after the window shuts, i.e. no further Testing submission could react to it._
+
+### Leaderboard context (live board, 2026-12-28 15:30 UTC+8)
+
+1,400 teams, 8 problems. Revenger is **760th at `0.8457`** (best completed = #2); 446 teams score ≥ `1.0`, the top 40 sit within `1.0405–1.0417`, and the organizer's zero-shot baselines all pass 8/8 — GPT-6.1 Sol `0.9465`, Grok 4.7 `0.9194`, Claude Opus 5.5 `0.8879`, Gemini 3.1 Pro `0.8740`, Muse Spark 1.3 `0.8628`, Kimi K3 `0.8617`, GLM 5.3 `0.8405`, DeepSeek V4 Pro `0.7369` — seven of them above us.
+
+| Category (problems) | Revenger | Top 40 | Gap ÷ 8 |
+| --- | ---: | ---: | ---: |
+| Scheduling = `hoffman1993` (1) | `0.1382` | `1.0000` | `0.108` |
+| Routing = `cordeau2006`, `fischetti1998`, `nagy2015`, `wang2019_lmts` (4) | `0.9318` | `1.062–1.064` | `0.066` |
+| Production & Inventory = `stocksim2026` (1) | `0.9016` | `1.073–1.077` | `0.022` |
+| Network Design & Location = `barnhart2000`, `bodur2017` (2) | `0.9992` | `1.0005–1.0009` | `0.001` |
+
+- The reference is "a frozen checker-accepted value" and the per-instance score is capped at `2.0`, so scores above `1.0` are real: the `wang2019_lmts` and `stocksim2026` references are beatable by roughly 6–9%. (October's 6-problem board, top `1.0269`, implies `cordeau2006 + nagy2015 ≈ 2.16` for the leaders against our `2.11`, hence `wang2019_lmts ≈ 1.09` for them. The split is inferred; the Routing sum is not.)
+- Per-team `hoffman1993` scores are on the board: 689 teams at exactly `1.0000`, including three zero-shot baselines; the five weaker baselines sit at `0.61–0.68`, i.e. one private instance at the reference and one at ~`0.24`. Our `large_1` scored `0.28–0.32` in both submissions, so the pattern is: **`large_5` is solved to the reference by almost every one-shot solver while ours returned nothing, and `large_1` is the genuinely hard one** (689 teams reach the reference, the rest stay near `0.3`).
+- Nothing else is public: no other team's code, per-problem scores or logs, and the top 40 carry no descriptions. The visible process difference is iteration volume (8–72 submissions, median ≈ 25, against our 3) and, per the baselines, model strength.
 
 ---
 
