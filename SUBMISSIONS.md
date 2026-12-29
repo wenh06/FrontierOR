@@ -15,6 +15,7 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
 | 8 | Testing | 2026-12-29 14:55 | `a1c4241` | `8fca5e64-3a5a-4020-a1ed-29606b778264` | `completed` | **`0.9838`** | `wang2019_lmts` only (`a1c4241`): the aggregate MIP's fleet rows as a flow balance on big models, and the pipeline's exact phase back to the long run of Submission #4 but killed at `0.615` of the limit. `wang2019_lmts` `0.9530 → 0.8078`: `large_1` `0.9585 → 0.8608`, `large_2` `0.9636 → 0.6464`, `large_4` `0.9369 → 0.9161`. The other seven problems unchanged. The leaderboard keeps the best submission (`1.0020`). |
 | 9 | Testing | 2026-12-29 20:10 | `a43dc12` | `5210e7c8-6d5b-4610-87de-39ba5d95f268` | `completed` | **`0.9986`** | `stocksim2026` probe only, reverted at once (`8eced02`): every shape except the 8-day path of at most 12,000 node-items returned a plan made worse by a known factor. `stocksim2026` `0.9541 → 0.9271`: `large_1` `1.0177 → 0.9366` (factor 1.0866: a 9+-day tree below the huge threshold, its zero plan the most the probe could do), `large_2` and `large_4` unchanged (both 8-day trees of at most 12,000 node-items). `wang2019_lmts` back at `0.9530` (Submission #7's solver). The other problems unchanged. |
+| 10 | Testing | 2026-12-29 20:47 | `b4f0a26` | `a6e6c8b4-0fca-4e08-bf2f-77d7d784c686` | `completed` | **`1.0020`** | `stocksim2026` only (`d9f612d`): the coarse-tree child from 4,500 node-items on, up to eight days. No private instance moved (`large_4` stays `0.8603`), so it has at most 4,500 node-items or its coarse plan was no better than its evolved plan. The change stays for Stage 1 on the strength of the benchmarks. The last Testing submission. |
 
 ---
 
@@ -74,6 +75,23 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 - **Per-instance best over all six submissions:** `stocksim2026` `0.9541` (`+0.0003` on this), `wang2019_lmts` `0.9953` (`large_1 0.9585` #5, `large_2 1.0904` #4, `large_4 0.9369` #5), so `1.0072` overall is reachable with what already exists; the whole gap is the `wang2019_lmts` `large_1` / `large_2` trade-off.
 
 ---
+
+## Submission #10 — Testing Stage (`a6e6c8b4-0fca-4e08-bf2f-77d7d784c686`): the coarse-tree child for `large_4`'s path
+
+- **Submitted:** `2026-12-29 20:47 UTC+8` (the user's explicit permission: "提交吧"). **Completed:** `20:50 UTC+8`. **The last Testing submission** (the daily quota resets at 13:00 UTC+8, one minute after the stage ends).
+- **Commit:** `b4f0a26` = Submission #7's solver + `d9f612d` (described above); `wang2019_lmts` is Submission #7's solver, Submission #9's probe is reverted.
+- **Overall Score: `1.0020`** - every problem and every private instance identical to Submission #7.
+
+| Problem | Sub #7 | Sub #10 | Per instance |
+| --- | :---: | :---: | --- |
+| `stocksim2026` | `0.9541` | `0.9541` | `large_1` `1.0177`, `large_2` `0.9843`, `large_4` `0.8603` (all unchanged) |
+| the other seven | - | unchanged | |
+
+**Takeaways.**
+- **`large_4` did not move.** The change reaches an 8-day tree only from 4,500 node-items on, and there it moved every benchmark by 1-4 %. So `large_4` has at most 4,500 node-items (17 items or fewer over eight days), or its coarse plan was no better than its evolved plan. The first is the more likely: all three scores equal Submission #7's to four decimals, while the plan's own run-to-run spread is about 0.1 % (`0.8594` against `0.8603`).
+- **What is left of `large_4` is a shape our generator does not make:** an 8-day tree with few items where the whole-tree MILP, the climb and the LNS never beat the evolved plan and the reference is 14 % below it. On every such tree of ours (`w8n8`, `w8n12`, `w8n16`, `days8`) the pipeline beats the evolved plan by 2-5 % and the coarse plan is the worse of the two. Nothing more can be learned about it in the Testing stage.
+- **The change stays in the solver for Stage 1** on the strength of the benchmarks: on 11 shapes of the new range it is 1.1-4.3 % cheaper and on 12 shapes outside it nothing changes.
+- **Where the Testing stage ends:** best total `1.0020` (Submissions #7 and #10). Per problem: `cordeau2006 1.0303`, `stocksim2026 0.9541`, `wang2019_lmts 0.9530`, `fischetti1998 1.0000`, `barnhart2000 0.9988`, `hoffman1993 1.0000`, `bodur2017 0.9996`, `nagy2015 1.0800`. The two known per-instance gaps that no schedule has closed: `stocksim2026` `large_4` (`0.8603`) and `wang2019_lmts`'s `large_1` / `large_2` (`0.9585` with one schedule, `1.0904` for `large_2` with another).
 
 ## `stocksim2026`: the coarse-tree child up to eight days from 4,500 node-items on (in Submission #10)
 
