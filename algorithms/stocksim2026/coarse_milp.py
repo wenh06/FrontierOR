@@ -1,10 +1,11 @@
 """Coarse-tree MILP for stocksim2026: the Sub #1 relaxed MILP on the top of the scenario tree only.
 
 The whole-tree MILP is out of reach on big instances (v1_milp.py stops at 12,000 node-items), but the top
-levels are what decide the plan. Solve the first `coarse_days` days only, then read the orders below them as a
-policy ("when the history has reached this state, order this"): every node under a coarse leaf gets that leaf's
-orders. The plan is repaired to feasibility and handed to the descent; on benchmarks with 10,000-80,000
-node-items the descent from it lands 1.4-2.3 % below where the evolved solver plateaus.
+levels are what decide the plan. Solve the first `coarse_days` days only; nothing is planned below the coarse
+tree: a regular order there cannot arrive inside it (so those are zero) and every node under a coarse leaf
+repeats that leaf's express orders. The plan is repaired to feasibility and handed to the descent; on
+benchmarks with 10,000-80,000 node-items the descent from it lands 1.4-2.3 % below where the evolved solver
+plateaus.
 
 usage: coarse_milp.py --problem stocksim2026 --instance I --output O --time-limit S --coarse-days K
 Every improving incumbent is expanded, repaired and written the moment HiGHS finds it, so a killed child has
