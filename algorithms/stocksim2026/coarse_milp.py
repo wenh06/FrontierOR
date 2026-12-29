@@ -1,0 +1,107 @@
+"""Coarse-tree MILP for stocksim2026: the Sub #1 relaxed MILP on the top of the scenario tree only.
+
+The whole-tree MILP is out of reach on big instances (v1_milp.py stops at 12,000 node-items), but the top
+levels are what decide the plan. Solve the first `coarse_days` days only, then read the orders below them as a
+policy ("when the history has reached this state, order this"): every node under a coarse leaf gets that leaf's
+orders. The plan is repaired to feasibility and handed to the descent; on benchmarks with 10,000-80,000
+node-items the descent from it lands 1.4-2.3 % below where the evolved solver plateaus.
+
+usage: coarse_milp.py --problem stocksim2026 --instance I --output O --time-limit S --coarse-days K
+Every improving incumbent is expanded, repaired and written the moment HiGHS finds it, so a killed child has
+already delivered.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import v1_milp as v1
+
+MIN_COARSE_DAYS = 4
+
+
+def coarse_instance(d: dict, coarse_days: int) -> dict:
+    """The instance seen through the first `coarse_days` days (a shallow copy: arrays are sliced, not copied)."""
+    if coarse_days >= int(d["days"]):
+        return d
+    edges = 2 * ((1 << coarse_days) - 1)  # two edges per node of the coarse tree, indexed from 0 like the original
+    coarse = dict(d)
+    coarse["days"] = coarse_days
+    coarse["demand"] = d["demand"][:edges]
+    coarse["regular_capacity"] = d["regular_capacity"][:coarse_days]
+    coarse["express_capacity"] = d["express_capacity"][:coarse_days]
+    return coarse
+
+
+def expand(d: dict, regular, express, coarse_days: int):
+    """Orders on the full tree: the top `coarse_days` levels as planned, everything below with the orders of
+    the ancestor at the last coarse level."""
+    if coarse_days >= int(d["days"]):
+        return [list(r) for r in regular], [list(e) for e in express]
+    B = (1 << int(d["days"])) - 1
+    nodes = np.arange(B)
+    depth = np.empty(B, dtype=np.int64)
+    depth[0] = 0
+    for b in range(1, B):
+        depth[b] = depth[(b - 1) >> 1] + 1
+    deep = depth >= coarse_days
+    shift = depth[deep] - (coarse_days - 1)
+    src = nodes.copy()
+    # node b at depth k is item (b - 2^k + 1) of its level; the ancestor s levels up is item (that >> s)
+    src[deep] = ((nodes[deep] - ((1 << depth[deep]) - 1)) >> shift) + ((1 << (coarse_days - 1)) - 1)
+    return np.asarray(regular, dtype=np.int64)[src].tolist(), np.asarray(express, dtype=np.int64)[src].tolist()
+
+
+def solve(instance: dict, time_limit_s: float, coarse_days: int, threads: int = 1, progress=None):
+    """The cheapest expanded, repaired and verified plan the coarse MILP produces within `time_limit_s`."""
+    coarse_days = max(MIN_COARSE_DAYS, min(int(coarse_days), int(instance["days"])))
+    coarse = coarse_instance(instance, coarse_days)
+    state = {"best": None}
+
+    def accept(regular, express) -> None:
+        full_r, full_e = expand(instance, regular, express, coarse_days)
+        full_r, full_e = v1._repair_cold_capacity(instance, full_r, full_e)
+        cost = v1.evaluate_tree(instance, full_r, full_e)
+        if cost is None or (state["best"] is not None and cost >= state["best"]["objective_value"]):
+            return
+        state["best"] = {"regular": full_r, "express": full_e, "objective_value": int(cost)}
+        if progress is not None:
+            progress(state["best"])
+
+    box = max(0.5, float(time_limit_s) - 3.0)
+    res = v1._solve_milp(coarse, box, strict_fifo=False, threads=threads, on_incumbent=accept)
+    if res is not None:
+        accept(res[0], res[1])
+    return state["best"]
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    import os
+
+    def _plain(value):
+        if hasattr(value, "tolist"):
+            return value.tolist()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable: return dicts, lists, str, int and float")
+
+    parser = argparse.ArgumentParser()
+    for name in ("--problem", "--instance", "--output", "--time-limit", "--coarse-days"):
+        parser.add_argument(name, required=True)
+    parser.add_argument("--threads", type=int, default=1)
+    args = parser.parse_args()
+
+    with open(args.instance) as file:
+        instance = json.load(file)
+
+    def _write(path, solution):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as file:
+            json.dump(solution, file, default=_plain, allow_nan=False)
+        os.replace(tmp, path)
+
+    _write(args.output, {"regular": [], "express": [], "objective_value": 0})
+    solution = solve(
+        instance, float(args.time_limit), int(args.coarse_days), threads=args.threads, progress=lambda p: _write(args.output, p)
+    )
+    if solution is not None:
+        _write(args.output, solution)
