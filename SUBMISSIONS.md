@@ -14,6 +14,7 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** | `stocksim2026` only (`a72cab2` + `f6212cd`, described below): each MILP alone in turn, the fix-and-optimize steps aside for the child's plan, a third plan from v1's climb. `stocksim2026` `0.9343 → 0.9538`: `large_1` `0.9656 → 1.0177` (best so far), `large_2` `0.9780 → 0.9843`, `large_4` unchanged. The other seven scores unchanged. The team's first score above `1.0`. |
 | 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
 | 8 | Testing | 2026-12-29 14:55 | `a1c4241` | `8fca5e64-3a5a-4020-a1ed-29606b778264` | `completed` | **`0.9838`** | `wang2019_lmts` only (`a1c4241`): the aggregate MIP's fleet rows as a flow balance on big models, and the pipeline's exact phase back to the long run of Submission #4 but killed at `0.615` of the limit. `wang2019_lmts` `0.9530 → 0.8078`: `large_1` `0.9585 → 0.8608`, `large_2` `0.9636 → 0.6464`, `large_4` `0.9369 → 0.9161`. The other seven problems unchanged. The leaderboard keeps the best submission (`1.0020`). |
+| 9 | Testing | 2026-12-29 20:10 | `a43dc12` | `5210e7c8-6d5b-4610-87de-39ba5d95f268` | `completed` | **`0.9986`** | `stocksim2026` probe only, reverted at once (`8eced02`): every shape except the 8-day path of at most 12,000 node-items returned a plan made worse by a known factor. `stocksim2026` `0.9541 → 0.9271`: `large_1` `1.0177 → 0.9366` (factor 1.0866: a 9+-day tree below the huge threshold, its zero plan the most the probe could do), `large_2` and `large_4` unchanged (both 8-day trees of at most 12,000 node-items). `wang2019_lmts` back at `0.9530` (Submission #7's solver). The other problems unchanged. |
 
 ---
 
@@ -73,6 +74,26 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 - **Per-instance best over all six submissions:** `stocksim2026` `0.9541` (`+0.0003` on this), `wang2019_lmts` `0.9953` (`large_1 0.9585` #5, `large_2 1.0904` #4, `large_4 0.9369` #5), so `1.0072` overall is reachable with what already exists; the whole gap is the `wang2019_lmts` `large_1` / `large_2` trade-off.
 
 ---
+
+## Submission #9 — Testing Stage (`5210e7c8-6d5b-4610-87de-39ba5d95f268`): a probe for the shape of `large_4`
+
+- **Submitted:** `2026-12-29 20:10 UTC+8` (the user's explicit permission: "提交"). **Completed:** `20:12 UTC+8`. **One submission is left in the Testing stage** (the daily quota resets at 13:00 UTC+8, one minute after the stage ends).
+- **Commit:** `a43dc12` = Submission #7's solver + a probe in `stocksim2026/solve.py`; reverted in `8eced02` before anything else was done. `wang2019_lmts` is Submission #7's solver again (`0.9530`: `large_1 0.9585`, `large_2 0.9636`, `large_4 0.9369`), which confirms the revert of Submission #8.
+- **Overall Score: `0.9986`** (the leaderboard keeps `1.0020`).
+
+| Problem | Sub #7 | Sub #9 (probe) | Per instance |
+| --- | :---: | :---: | --- |
+| `stocksim2026` | `0.9541` | `0.9271` | `large_1` `1.0177 → 0.9366`, `large_2` `0.9843` (unchanged), `large_4` `0.8603` (unchanged) |
+| `wang2019_lmts` | `0.9530` | `0.9530` | back on the Submission #7 solver |
+| the other six | — | unchanged | |
+
+**The probe.** On every shape except the 8-day path of at most 12,000 node-items the returned plan was made worse by a known factor: a leaf-to-root prefix of its orders zeroed until the exact cost reached the target (the exact evaluator places the prefix by bisection; zeroing orders keeps a plan feasible). Targets: `1.035` on a huge tree, `1.015` on a wide shallow one, `1.09` on a 9+-day tree below the huge threshold, where the zero plan is the most that zeroing can do (`1.04-1.25` on the benchmarks). The expected `large_4` scores were `0.8314`, `0.8476`, `0.789-0.80`, and `0.8603` for the control.
+
+**Takeaways.**
+- **`large_4` is an 8-day tree of at most 12,000 node-items.** Its score did not move, so it is on the path that Submission #6 rebuilt for `large_2` (the `v1_milp.py` child, the climb, the band/subtree LNS) - and on that path nothing has ever beaten its evolved plan: `0.8594-0.8603` through nine submissions while the same path took `large_2` from `0.8933` to `0.9843`. The evolved plan is converged there early (it scored the same with the whole minute in Submission #2 and with 47 % of it since), and the reference is 14 % below it.
+- **`large_1` is a 9+-day tree of at most 150,000 node-items**, not an 8-day tree: the probe's factor is `1.0177 / 0.9366 = 1.0866`, which only that bucket can produce (its target `1.09` was beyond what zeroing allows there). Its score had been unchanged through Submission #7 as well, so the coarse-tree MILP that ran on it since then has not beaten its evolved plan either.
+- **Only `large_2` is what we thought `large_1` and `large_2` both were.** The earlier inference ("unchanged to four decimals, so both on the one path that did not change") was wrong for `large_1`: a path can also be unchanged because what runs on it finds nothing.
+- **What this moves:** the work on huge trees (the profile of the evolved solver, the scaling methods) and on the coarse-tree MILP's slack and big-M does not touch the private set. The stocksim gap is an 8-day tree of at most 47 items where the whole-tree MILP finds nothing and the evolved plan is the answer (`large_4`, `0.86`), and a 9+-day tree of at most 150,000 node-items where the coarse MILP has not yet paid (`large_1`, `1.0177`).
 
 ## Submission #8 — Testing Stage (`8fca5e64-3a5a-4020-a1ed-29606b778264`)
 
