@@ -99,6 +99,9 @@ _MIP_CAP_S = None
 _POLISH_CAP_S = None
 _EVOLVED_NO_MIP = False
 _COARSE_SLACK = 1.08  # a coarse plan is polished when its cost is within this factor of the best plan so far
+# Up to eight days the same with 30 %: a raw coarse plan 15-30 % above the best plan still descends 4-12 % below
+# it (the descent, not the MILP box, is what makes those plans good), and the 8 % threw exactly those away.
+_COARSE_SLACK_SHALLOW = 1.30
 _BUILD_S = 4.0  # next to the child's MILP a shorter climb is not worth polishing (2.5 s: +0.9 % on one benchmark)
 _WIDE_ITEMS = 25  # from this many items on a second coarse MILP, one level shallower, runs next to the first
 # From this many node-items on, up to eight days, the coarse-tree child takes the place of the whole-tree MILP
@@ -2529,15 +2532,24 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     climb and the stepping aside only happen where the child solves a MILP at all (up to 12,000 node-items);
     on bigger trees the child climbs for the whole minute itself and the fix-and-optimize keeps its time.
 
-    From nine days on there is a fourth plan, `coarse_milp.py`: the relaxed MILP on the top seven days of the
-    tree only, with nothing but the coarse leaves' express orders below them, repaired and polished here with
-    the descent. On benchmarks with 9-12 days it lands 1-5 % below everything else; the child reports every
-    incumbent expanded and repaired, and each one within 8 % of the best plan so far gets its polish. Where the
-    MILP child solves no MILP (more than 12,000 node-items, or up to eight days from 4,500 node-items on) the
-    coarse child is there at any number of days:
-    on a wide tree of eight days or less nothing else would run at all, and the solver used to return the
-    evolved plan after half a minute. With many items it solves two depths one after the other (`_coarse_plan`).
-    Beyond `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
+    The fourth plan is `coarse_milp.py`: the relaxed MILP on the top levels of the tree only, with nothing but
+    the coarse leaves' express orders below them, repaired and polished here with the descent. From nine days on
+    it is the top seven days, and on benchmarks with 9-12 days it lands 1-5 % below everything else; the child
+    reports every incumbent expanded and repaired, and each one within `_COARSE_SLACK` of the best plan so far
+    gets its polish. Where the MILP child solves no MILP (more than 12,000 node-items, or up to eight days from
+    `_COARSE_FROM` node-items on) the coarse child is there at any number of days: on a wide tree of eight days
+    or less nothing else would run at all, and the solver used to return the evolved plan after half a minute.
+    With many items it solves two depths one after the other (`_coarse_plan`).
+
+    Up to eight days with few items (at most `_COARSE_FROM` node-items) the coarse child takes the place of the
+    climb: the top days-2 levels in a 20-s box, next to the MILP child and with nothing else running for the
+    first 15 s of it. On half of forty random degenerate shapes of that size the whole-tree MILP never lands,
+    the climb and the fix-and-optimize gain nothing, and the coarse plan lands 1-15 % below everything (on the
+    hardest of them HiGHS's first feasible plan is the good one and comes 22 s into the box: a 12-s box gets
+    nothing there); on the other half nothing measurable is lost (the climb is worth 0-0.3 % there). A raw
+    coarse plan is judged with `_COARSE_SLACK_SHALLOW`, and one that arrives less than three seconds before
+    the pause is left for after the MILP child's window, so that no descent runs in it. Beyond
+    `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
     """
     global _HIGHS_THREADS, _EVOLVED_NO_MIP
     start = time.monotonic()
@@ -2635,13 +2647,19 @@ def solve(instance: dict, time_limit_s: int) -> dict:
         """`plan` after the descent from it, at most a few seconds; the plan itself when that found nothing."""
         return _polish(instance, plan, 3.0)
 
-    def take_coarse():
+    slack = _COARSE_SLACK_SHALLOW if days <= 8 else _COARSE_SLACK
+
+    def take_coarse(min_s: float = 0.0):
         """The cheapest descent from a coarse child's newest plan where that plan is close enough to the best
-        to be worth it; None when there is nothing new and worthwhile."""
+        to be worth it; None when there is nothing new and worthwhile. A plan that shows up less than `min_s`
+        seconds before the pause is left for after the MILP child's window."""
         out = None
         for index, handle in enumerate(coarse):
             plan = newest(handle, f"coarse{index}")
-            if plan is None or plan["objective_value"] > best["objective_value"] * _COARSE_SLACK:
+            if plan is None or plan["objective_value"] > best["objective_value"] * slack:
+                continue
+            if min_s and 0.0 < pause - time.monotonic() < min_s:
+                seen[f"coarse{index}"] = None  # read this plan again after the pause
                 continue
             if plan["objective_value"] in polished_raw:
                 continue
@@ -2655,13 +2673,20 @@ def solve(instance: dict, time_limit_s: int) -> dict:
         new = newest(child, "child")
         if new is not None:
             plans.append((new["regular"], new["express"], new["objective_value"]))
-        polished = take_coarse()
+        polished = take_coarse(3.0)
         if polished is not None:
             plans.append((polished["regular"], polished["express"], polished["objective_value"]))
         return min(plans, key=lambda plan: plan[2]) if plans else None
 
     try:
-        if milp_child:
+        if milp_child and days <= 8:
+            # Up to eight days with few items the coarse child takes the place of the climb and has the second
+            # CPU to itself next to the MILP child until it is done (a box next to the fix-and-optimize solves
+            # a third less); the fix-and-optimize follows until the pause.
+            coarse = start_coarse([(max(4, days - 2), 20.0)], 23.0)
+            while time.monotonic() < start + 0.64 * limit and any(h[0].poll() is None for h in coarse):
+                time.sleep(0.1)
+        elif milp_child:
             best = _cheaper(instance, best, _polish(instance, _build(instance), 2.0))
             _trace(f"after the climb {best['objective_value']}")
             if days >= 9:  # the coarse child waits for the climb: next to two children the climb loses a third
@@ -2692,7 +2717,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
             last = _finish_child(handle, stop)
             if (
                 last is not None
-                and last["objective_value"] <= best["objective_value"] * _COARSE_SLACK
+                and last["objective_value"] <= best["objective_value"] * slack
                 and last["objective_value"] not in polished_raw  # already descended from on the way
                 and end - time.monotonic() > 2.8
             ):
