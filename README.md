@@ -169,6 +169,7 @@ Full per-problem and per-instance breakdowns are maintained in [SUBMISSIONS.md](
 | 4 | Testing | 2026-12-28 23:41 | `c57b38e` | `0c912feb-4aae-4b4a-8d0a-6a4371e91a8f` | `completed` | **`0.9919`** |
 | 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** |
 | 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** |
+| 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
 
 :point_right: [Back to TOC](#frontieror)
 

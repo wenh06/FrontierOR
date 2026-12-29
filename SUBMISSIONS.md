@@ -12,6 +12,7 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 4 | Testing | 2026-12-28 23:41 | `c57b38e` | `0c912feb-4aae-4b4a-8d0a-6a4371e91a8f` | `completed` | **`0.9919`** | Both portfolios rebuilt and the `hoffman1993` engine race. `stocksim2026` `0.9061 → 0.9343` (`large_2` `0.8933 → 0.9780`); `wang2019_lmts` `0.9173 → 0.8925`: `large_2` `0.9227 → 1.0904` but `large_1` `0.9067 → 0.6559`; the other six problem scores unchanged. |
 | 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** | `wang2019_lmts` only: the pipeline's exact phase now runs in a child that is killed at its deadline, so the MIP child keeps its time. `large_1` `0.6559 → 0.9585` (best so far), `large_2` `1.0904 → 0.9636`, `large_4` `0.9313 → 0.9369`; problem `0.9530` (`+0.0605`). The other seven scores unchanged. |
 | 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** | `stocksim2026` only (`a72cab2` + `f6212cd`, described below): each MILP alone in turn, the fix-and-optimize steps aside for the child's plan, a third plan from v1's climb. `stocksim2026` `0.9343 → 0.9538`: `large_1` `0.9656 → 1.0177` (best so far), `large_2` `0.9780 → 0.9843`, `large_4` unchanged. The other seven scores unchanged. The team's first score above `1.0`. |
+| 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
 
 ---
 
@@ -72,10 +73,32 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 
 ---
 
-## `stocksim2026`: a fourth plan from the coarse-tree MILP (not submitted)
+## Submission #7 — Testing Stage (`b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af`)
+
+- **Submitted:** `2026-12-29 13:08 UTC+8` (the CLI counted four submissions left that day). **Completed:** `13:10 UTC+8` (76 s).
+- **Commit:** `927b4df` = Submission #5 + the four `stocksim2026` commits described below (`e14b1a2`, `3b99072`, `6af0256`, `a0c957d`); the other seven solvers and `frontieror.toml` (`requirements = []`) are as in Submission #6.
+- **Overall Score: `1.0020`** (Submission #6 `1.001941`).
+
+| Problem | Problem Score (Δ vs #6) | Instance | Set | Instance Score | Δ vs #6 |
+| --- | :---: | --- | :---: | :---: | :---: |
+| `stocksim2026` | **`0.9541`** (`+0.0003`) | `large_instance_1` | private | `1.0177` | `0` |
+| | | `large_instance_2` | private | `0.9843` | `0` |
+| | | `large_instance_4` | private | `0.8603` | `+0.0009` |
+| | | `tiny_instance` | public | `1.0000` | `0` |
+| other seven | unchanged | | | | `0` | |
+
+#### Diagnostic Takeaways
+
+- **`large_1` and `large_2` are eight-day trees.** Both scores are unchanged to four decimals, and the only path of the solver that did not change is the one for trees of up to eight days with at most 12,000 node-items (the `v1_milp.py` child, the climb, the bands). The coarse-tree child is not started there, so none of its benchmark gains (0.8-5.4 % on nine- to twelve-day trees) reached the judge.
+- **`large_4` moved for the first time in six submissions, by a tenth of a percent.** That is the size of the change on the huge-tree path, where the evolved child got its limit minus 2 s and nothing else runs: had the coarse child or the wide-tree children acted there, the move would be 2-5 % (`stress_large`, `x12n12`). So `large_4` is most likely a tree beyond 150,000 node-items, where the evolved solver's plan is the whole answer and sits 14 % above the reference.
+- **Where stocksim2026 stands:** `large_1 1.0177` (above the reference), `large_2 0.9843` (the `v1_milp.py` plan; Sub #1 had `0.9851` with that solver alone for the whole minute), `large_4 0.8603`. The two remaining levers are different in kind: `large_2` is the eight-day schedule (its plan lands with seconds to spare; nothing left to squeeze by timing), and `large_4` needs a method that scales past 150,000 node-items - neither the tree MILPs nor the per-node descent do.
+
+---
+
+## `stocksim2026`: a fourth plan from the coarse-tree MILP (in Submission #7)
 
 - **Commit:** `e14b1a2` + `3b99072` + `6af0256` + `a0c957d` (`stocksim2026` only; everything else is as in Submission #6): new `coarse_milp.py`, `solve.py`. `pre-commit` clean, `ruff` clean on the new file.
-- **Status:** not submitted. Validated natively with both sandbox threads pinned to one physical core and in Docker (2 vCPU / 4 GB).
+- **Status:** submitted as Submission #7 (results above). Validated natively with both sandbox threads pinned to one physical core and in Docker (2 vCPU / 4 GB).
 - **Idea.** The whole-tree relaxed MILP is out of reach on big trees (`v1_milp.py` stops at 12,000 node-items) and needs 20 s of HiGHS time for its decisive plan on small ones. But the top levels of the tree are what decide the plan. So solve the relaxed MILP on the **top seven days only** (127 x items node-items, whatever the size of the tree) and keep its orders: on the levels it planned, plus, below them, the same fill-in everywhere - no regular orders (an order at the last coarse level cannot arrive in time, and an item with a lead of seven days or more is never ordered at all) and the express orders of the coarse leaf repeated at every node under it. The plan is repaired to feasibility with the exact evaluator and polished with the evolved descent, which builds the rest. The descent is where it pays: from the expanded plan it lands in a basin 2-6 % below the one it reaches from the evolved solver's plan.
 - **Evidence for the idea, alone on two real cores, one 20-s coarse MILP and one descent (3.5 s)** ("Sub #6" is the Submission #6 solver in the single lane; "descent" is the polished coarse plan before any fix-and-optimize):
 
