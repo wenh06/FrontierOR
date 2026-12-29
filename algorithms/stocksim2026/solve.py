@@ -101,6 +101,9 @@ _EVOLVED_NO_MIP = False
 _COARSE_SLACK = 1.08  # a coarse plan is polished when its cost is within this factor of the best plan so far
 _BUILD_S = 4.0  # next to the child's MILP a shorter climb is not worth polishing (2.5 s: +0.9 % on one benchmark)
 _WIDE_ITEMS = 25  # from this many items on a second coarse MILP, one level shallower, runs next to the first
+# Beyond this many node-items nothing in the portfolio moves the evolved plan (12-16 day trees with 245,000-655,000:
+# coarse plans 4-13 % above it, subtrees 0.01 %), so the evolved solver gets the minute to itself.
+_HUGE_NODE_ITEMS = 150_000
 _TRACE = bool(os.environ.get("STOCKSIM_TRACE"))
 _T0 = time.monotonic()
 
@@ -2510,7 +2513,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     incumbent expanded and repaired, and each one within 8 % of the best plan so far gets its polish. Where the
     MILP child solves no MILP (more than 12,000 node-items) the coarse children are there at any number of
     days: on a wide tree of eight days or less nothing else would run at all, and the solver used to return
-    the evolved plan after half a minute.
+    the evolved plan after half a minute. Beyond `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
     """
     global _HIGHS_THREADS, _EVOLVED_NO_MIP
     start = time.monotonic()
@@ -2525,10 +2528,18 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     resume = start + 0.84 * limit  # ... for this long at the most
     # One thread for every HiGHS model of this process: it shares the sandbox's two CPUs with the child.
     _HIGHS_THREADS = 1
+    days = int(instance["days"])
+    nodes_items = ((1 << days) - 1) * len(instance["items"])
+    huge = nodes_items > _HUGE_NODE_ITEMS
     best = None
-    evolved = _start_child("solve.py", instance, limit, threads=2, extra=["--evolved-only"])
+    # On a huge tree the evolved plan is the answer (nothing that follows moves it): the child ends by its own
+    # deadline, so it gets the minute minus a margin and is waited for instead of being killed at 0.73 of the
+    # limit, where it has written nothing yet - a 16-day tree then overran the limit on the fallback.
+    evolved = _start_child("solve.py", instance, limit - 2.0 if huge else limit, threads=2, extra=["--evolved-only"])
     if evolved is not None:
-        best = _verified(instance, _finish_child(evolved, min(stop - 10.0, start + 0.9 * limit)))
+        best = _verified(
+            instance, _finish_child(evolved, start + 0.93 * limit if huge else min(stop - 10.0, start + 0.9 * limit))
+        )
     if best is None:
         _trace("evolved child gave nothing: descent alone in this process")
         saved = _EVOLVED_NO_MIP
@@ -2542,15 +2553,17 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     if best is None:  # nothing verified so far: ordering nothing is always feasible
         from v1_milp import evaluate_tree
 
-        zero = [[0] * len(instance["items"]) for _ in range((1 << int(instance["days"])) - 1)]
+        zero = [[0] * len(instance["items"]) for _ in range((1 << days) - 1)]
         best = {"regular": zero, "express": [list(row) for row in zero]}
         best["objective_value"] = evaluate_tree(instance, best["regular"], best["express"]) or 0
     _trace(f"evolved plan {best['objective_value']}")
+    if huge:
+        _trace(f"final {best['objective_value']}")
+        return best
 
-    days = int(instance["days"])
     # v1_milp.py solves a MILP only up to 12,000 node-items; on bigger trees it climbs for the whole minute
     # itself and the fix-and-optimize needs every second next to it.
-    milp_child = ((1 << days) - 1) * len(instance["items"]) <= 12_000
+    milp_child = nodes_items <= 12_000
     # The Sub #1 MILP child only where it solves a MILP; on bigger trees its climb from zero orders is worth
     # less than the CPUs it takes next to the coarse-tree child.
     child = _start_child("v1_milp.py", instance, min(50.0, 0.8 * limit), threads=1, extra=[]) if milp_child else None
