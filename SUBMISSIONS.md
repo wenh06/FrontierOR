@@ -75,6 +75,31 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 
 ---
 
+## `stocksim2026`: the coarse-tree child up to eight days from 4,500 node-items on (in Submission #10)
+
+- **Commit:** `d9f612d` (the only change since Submission #7's solver; Submission #9's probe is reverted).
+- **Why.** Submission #9's probe put `large_4` on the 8-day path of at most 12,000 node-items, where `v1_milp.py`'s whole-tree MILP runs and nothing has beaten the evolved plan in nine submissions. On benchmarks with 20-47 items that MILP finds nothing at its root (`w8n24`: the child's last plan is `None`), and the coarse MILP on the tree without its last two levels, expanded and repaired, lands 2-4 % below the whole pipeline: `w8n24` `492,407` against `472,785` for the coarse plan alone, reached in 21 s.
+- **What.** From 4,500 node-items on, up to eight days, the coarse-tree child takes the v1 child's place (the path of the wide trees since Submission #7: the evolved child first, then the coarse child next to the fix-and-optimize, each plan within 8 % of the best descended). The child solves the tree without its last two levels first (a 16-s box), then one level deeper when that has at most 4,500 node-items (the best depth with 32 items, nothing at all with 47), else one shallower. Longer boxes give the same plan (20 s and 45 s), so the time goes to neither. With 8-16 items the whole-tree MILP and the LNS stay ahead (`w8n16`: `321,919` against `325,638`), so those trees keep their path.
+- **Benchmarks (60 s, native, one lane per shape).**
+
+| Shape | Node-items | Submission #7's solver | This | |
+| --- | :---: | ---: | ---: | :---: |
+| `w8n20` | 5,100 | `337,997` | `331,741` | `-1.8 %` |
+| `w8n24` | 6,120 | `492,407` | `471,948` | `-4.2 %` |
+| `w8n32` | 8,160 | `432,727` | `422,965` | `-2.3 %` |
+| `w8n40` | 10,200 | `838,573` | `829,209` | `-1.1 %` |
+| `w8n47` | 11,985 | `931,665` | `899,342` | `-3.4 %` |
+| `w7n36` | 4,572 | `361,960` | `348,424` | `-3.6 %` |
+| `w7n40` | 5,080 | `419,594` | `401,239` | `-4.3 %` |
+| `w7n60` | 7,620 | `655,616` | `630,902` | `-3.8 %` |
+| `w7n90` | 11,430 | `641,347` | `634,068` | `-1.1 %` |
+| `w6n80` / `w6n150` | 5,040 / 9,450 | `244,116` / `842,528` | `244,116` / `832,523` | `-` / `-1.2 %` |
+| `w8n8`, `w8n12`, `w8n16` (keep their path) | 2,040-4,080 | `112,631`, `169,525`, `321,919` | `112,513`, `169,525`, `321,919` | unchanged |
+| `w8n48`, `w7n100`, `days8`, `days9`, `d9n20`, `d10n20` | - | Submission #7's values | `462,103`, `455,171`, `202,309`, `251,200`, `760,628`, `1,637,135` | unchanged |
+
+- **Docker (2 CPUs):** `w8n24` `471,948` in 55.2 s, `w8n47` `899,342` in 54.8 s, `w7n90` `634,068` in 50.3 s, `w7n40` `401,239` in 55.3 s; the public `tiny_instance` passes.
+- **What this can and cannot reach.** It moves `large_4` only if that tree has more than 4,500 node-items (18 items or more over eight days, 36 or more over seven); if it has fewer, the submission changes none of the three private instances. `large_1` (nine days or more) is not on this path. `large_2` keeps its path below 4,500 node-items, where the whole-tree MILP is what produced its `0.9843`.
+
 ## Submission #9 — Testing Stage (`5210e7c8-6d5b-4610-87de-39ba5d95f268`): a probe for the shape of `large_4`
 
 - **Submitted:** `2026-12-29 20:10 UTC+8` (the user's explicit permission: "提交"). **Completed:** `20:12 UTC+8`. **One submission is left in the Testing stage** (the daily quota resets at 13:00 UTC+8, one minute after the stage ends).
