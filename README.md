@@ -170,6 +170,7 @@ Full per-problem and per-instance breakdowns are maintained in [SUBMISSIONS.md](
 | 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** |
 | 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** |
 | 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
+| 8 | Testing | 2026-12-29 14:55 | `a1c4241` | `8fca5e64-3a5a-4020-a1ed-29606b778264` | `completed` | **`0.9838`** | `wang2019_lmts` only: the aggregate MIP's fleet rows as a flow balance on big models, the exact phase long again but killed at `0.615` of the limit. `wang2019_lmts` `0.9530 → 0.8078` (`large_2` lost the root cut round that Submission #4 had run to its end: `0.9636 → 0.6464`; `large_1` `0.9585 → 0.8608`; `large_4` `0.9369 → 0.9161`). The other seven problems unchanged. |
 
 :point_right: [Back to TOC](#frontieror)
 

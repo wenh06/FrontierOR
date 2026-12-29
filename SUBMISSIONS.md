@@ -13,6 +13,7 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** | `wang2019_lmts` only: the pipeline's exact phase now runs in a child that is killed at its deadline, so the MIP child keeps its time. `large_1` `0.6559 → 0.9585` (best so far), `large_2` `1.0904 → 0.9636`, `large_4` `0.9313 → 0.9369`; problem `0.9530` (`+0.0605`). The other seven scores unchanged. |
 | 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** | `stocksim2026` only (`a72cab2` + `f6212cd`, described below): each MILP alone in turn, the fix-and-optimize steps aside for the child's plan, a third plan from v1's climb. `stocksim2026` `0.9343 → 0.9538`: `large_1` `0.9656 → 1.0177` (best so far), `large_2` `0.9780 → 0.9843`, `large_4` unchanged. The other seven scores unchanged. The team's first score above `1.0`. |
 | 7 | Testing | 2026-12-29 13:08 | `927b4df` | `b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af` | `completed` | **`1.0020`** | `stocksim2026` only (`e14b1a2` + `3b99072` + `6af0256` + `a0c957d`, described below): the coarse-tree MILP, wide trees, huge trees, one coarse child. `stocksim2026` `0.9538 → 0.9541`: `large_1` and `large_2` unchanged to four digits (both on the eight-day path), `large_4` `0.8594 → 0.8603` (its first move in six submissions, a tenth of a percent). The other seven problems unchanged. |
+| 8 | Testing | 2026-12-29 14:55 | `a1c4241` | `8fca5e64-3a5a-4020-a1ed-29606b778264` | `completed` | **`0.9838`** | `wang2019_lmts` only (`a1c4241`): the aggregate MIP's fleet rows as a flow balance on big models, and the pipeline's exact phase back to the long run of Submission #4 but killed at `0.615` of the limit. `wang2019_lmts` `0.9530 → 0.8078`: `large_1` `0.9585 → 0.8608`, `large_2` `0.9636 → 0.6464`, `large_4` `0.9369 → 0.9161`. The other seven problems unchanged. The leaderboard keeps the best submission (`1.0020`). |
 
 ---
 
@@ -72,6 +73,28 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 - **Per-instance best over all six submissions:** `stocksim2026` `0.9541` (`+0.0003` on this), `wang2019_lmts` `0.9953` (`large_1 0.9585` #5, `large_2 1.0904` #4, `large_4 0.9369` #5), so `1.0072` overall is reachable with what already exists; the whole gap is the `wang2019_lmts` `large_1` / `large_2` trade-off.
 
 ---
+
+## Submission #8 — Testing Stage (`8fca5e64-3a5a-4020-a1ed-29606b778264`)
+
+- **Submitted:** `2026-12-29 14:55 UTC+8` (the CLI counted three submissions left that day). **Completed:** `14:58 UTC+8` (about 3 min; the first attempt stopped at the interactive confirmation, which needs `--yes`).
+- **Commit:** `a1c4241` = Submission #7 + one `wang2019_lmts` commit; the other seven solvers and `frontieror.toml` (`requirements = []`) are as in Submission #7.
+- **Overall Score: `0.9838`** (Submission #7 `1.0020`; the leaderboard keeps the best submission).
+
+| Problem | Sub #7 | Sub #8 | Per instance |
+| --- | :---: | :---: | --- |
+| `wang2019_lmts` | `0.9530` | **`0.8078`** | `large_1` `0.9585 → 0.8608`, `large_2` `0.9636 → 0.6464`, `large_4` `0.9369 → 0.9161` |
+| the other seven | — | unchanged | `cordeau2006 1.0303`, `stocksim2026 0.9541`, `fischetti1998 1.0000`, `barnhart2000 0.9988`, `hoffman1993 1.0000`, `bodur2017 0.9996`, `nagy2015 1.0800` |
+
+**What changed.** (1) `agg_mip.py`: the dense interval-graph clique rows of the fleet constraints (up to `dur` nonzeros per trip variable, 16-43 s of HiGHS presolve on the benchmarks) are written as a flow balance with two nonzeros per trip variable when the clique rows would have more than 600K nonzeros (the LP is identical on five instances); smaller models keep the clique rows, because on one benchmark (`S4`) HiGHS finds improvements with the cliques that it never finds with the flow rows. Routes that a dominating route covers are left out. (2) `solve.py`: with 81-1200 trips the pipeline's exact phase gets `0.58 / 0.50` of the budget again, the schedule of Submission #4, which scored `1.0904` on `large_2`.
+
+**What the benchmarks said.** Five runs of this schedule against two of the old one (14 instances, sum of ratios to the best): `14.66-15.18` against `14.92 / 14.97`; on average `A2` `-4 %`, `F1` `-14 %`, `D1` `-2.5 %`, `E1` `-1.4 %`, but `S4` `+14 %`, `B1` `+2 %`. The run-to-run spread was larger than the difference between the schedules, so the submission was made as a measurement of which kind the private instances are.
+
+**Takeaways.**
+- **`large_2`'s `1.0904` (Submission #4) needs the exact phase's last root cut round, and killing the phase at `0.615` of the limit loses it.** Submission #4 ran that phase in-process, so the round ran to its end (about 48 s). Since Submission #5 the phase is a forked child killed at a fixed time (`f7436ca`); at `36.9 s` the round on `large_2` was still running and nothing of it came back: `0.6464`, the heuristic's own level. The schedule in the code looked the same as Submission #4's; the difference was the kill.
+- **`large_1` is the aggregate child's instance, and the child follows its warm start more than its seconds.** With the exact phase killed, the child started from the heuristic's trips and had about 12 s: `0.8608` (Submissions #5-#7: 19-27 s from the exact phase's result, `0.9585`).
+- **Starting the child before the exact phase with 47 s does not replace it**: from the heuristic's trips the child ends 7-12 % above where it ends from the exact phase's trips with 13 s (benchmarks `A2`, `S4`), and its result improves only slowly with time.
+- **What is known to be reachable per instance:** `large_1 0.9585` (Submissions #5-#7), `large_2 1.0904` (Submission #4), `large_4 0.9369` (Submissions #5-#7); `0.9952` together, against the best single schedule so far, `0.9530`. The two big instances compete for the same seconds of the minute: `large_2` for a cut round that ends at about 48 s, `large_1` for the aggregate child after it. The next attempt runs the child from the start next to the long exact phase, on the sandbox's second CPU.
+- **My earlier falsification of the aggregate-model surgery was wrong**: the sparse rows had been written incorrectly three times (the benchmark conclusions drawn from that model were retracted in the handoff notes). With the correct rows the warm-started child is a real gain on the biggest benchmarks (`F1` `52,382 → 43,815`, `A2` from the exact phase's `18,038` to `16,755` in 13 s); cold, the model still finds nothing useful in 25 s, so the "recover the fractional incumbents" idea is closed.
 
 ## Submission #7 — Testing Stage (`b76b5d24-4c42-4ee8-b1f2-1394dcd8b8af`)
 
