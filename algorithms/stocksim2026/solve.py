@@ -2470,19 +2470,25 @@ def _abandon_child(handle) -> None:
     shutil.rmtree(handle[2], ignore_errors=True)
 
 
-def _coarse_depths(days: int, n_items: int) -> list[int]:
-    """Depths of the coarse MILPs, deepest first: seven days at the most and never the whole tree (its last
-    level orders nothing).
+def _coarse_plan(days: int, n_items: int) -> list[tuple[int, float | None]]:
+    """The coarse MILPs of one child, in order, as (depth, box seconds): seven days at the most and never the
+    whole tree (its last level orders nothing).
 
-    With many items the deeper model is too big for HiGHS to get anywhere inside its box: with 40 items over
-    nine days the seven-day model lands 1.5 % above the six-day one, with 48 items over eight days the seven-day
-    model is the best. No rule on the size tells the two apart, so from `_WIDE_ITEMS` on both run.
+    With many items the deeper model is sometimes too big for HiGHS inside its box (40 items over nine days:
+    the seven-day model lands 1.5 % above the six-day one) and sometimes not (48 items over eight days: the
+    seven-day model is the best). No rule on the size tells the two apart, so from `_WIDE_ITEMS` on both
+    depths run, one after the other in the same child; from nine days on the one with at most 3,500 node-items
+    goes first, because the fix-and-optimize only leaves it half of the box.
     """
     top = min(7, days - 1)
-    depths = [top]
-    if n_items >= _WIDE_ITEMS and top - 1 >= 4:
-        depths.append(top - 1)
-    return depths
+    if n_items < _WIDE_ITEMS or top - 1 < 4:
+        return [(top, None)]
+    if days <= 8:
+        return [(top, 22.0), (top - 1, 20.0)]
+    first = top
+    while first > 4 and ((1 << first) - 1) * n_items > 3_500:
+        first -= 1
+    return [(first, 18.0), (top - 1 if first == top else min(top, first + 1), 9.0)]
 
 
 def solve(instance: dict, time_limit_s: int) -> dict:
@@ -2511,9 +2517,10 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     tree only, with nothing but the coarse leaves' express orders below them, repaired and polished here with
     the descent. On benchmarks with 9-12 days it lands 1-5 % below everything else; the child reports every
     incumbent expanded and repaired, and each one within 8 % of the best plan so far gets its polish. Where the
-    MILP child solves no MILP (more than 12,000 node-items) the coarse children are there at any number of
-    days: on a wide tree of eight days or less nothing else would run at all, and the solver used to return
-    the evolved plan after half a minute. Beyond `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
+    MILP child solves no MILP (more than 12,000 node-items) the coarse child is there at any number of days:
+    on a wide tree of eight days or less nothing else would run at all, and the solver used to return the
+    evolved plan after half a minute. With many items it solves two depths one after the other (`_coarse_plan`).
+    Beyond `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
     """
     global _HIGHS_THREADS, _EVOLVED_NO_MIP
     start = time.monotonic()
@@ -2568,23 +2575,26 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     # less than the CPUs it takes next to the coarse-tree child.
     child = _start_child("v1_milp.py", instance, min(50.0, 0.8 * limit), threads=1, extra=[]) if milp_child else None
 
-    def start_coarse(depths: list[int], budget_s: float) -> list:
-        return [
-            handle
-            for handle in (
-                _start_child("coarse_milp.py", instance, budget_s, threads=1, extra=["--coarse-days", str(k)]) for k in depths
-            )
-            if handle is not None
-        ]
+    def start_coarse(schedule: list[tuple[int, float | None]], nominal_s: float) -> list:
+        """One coarse child that solves `schedule` in order; a None box takes everything the child has left."""
+        boxes = sum(0.0 if box is None else box for _, box in schedule)
+        spec = ",".join(str(k) if box is None else f"{k}:{box:g}" for k, box in schedule)
+        handle = _start_child(
+            "coarse_milp.py",
+            instance,
+            min(nominal_s, boxes + 3.0) if boxes else nominal_s,
+            threads=1,
+            extra=["--coarse-days", spec],
+        )
+        return [handle] if handle is not None else []
 
     coarse = []
     if not milp_child:
         # Up to eight days nothing else runs on a wide tree (no band fits it and no subtree is small enough),
-        # so the coarse children get the time; from nine days on the fix-and-optimize keeps its share.
-        if days <= 8:
-            coarse = start_coarse(_coarse_depths(days, len(instance["items"])), min(48.0, 0.8 * limit))
-        else:
-            coarse = start_coarse(_coarse_depths(days, len(instance["items"])), min(30.0, 0.5 * limit))
+        # so the coarse child gets the time; from nine days on the fix-and-optimize keeps its share.
+        coarse = start_coarse(
+            _coarse_plan(days, len(instance["items"])), min(48.0, 0.8 * limit) if days <= 8 else min(30.0, 0.5 * limit)
+        )
     seen = {"child": None}
     polished_raw = set()
 
@@ -2638,7 +2648,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
             best = _cheaper(instance, best, _polish(instance, _build(instance), 2.0))
             _trace(f"after the climb {best['objective_value']}")
             if days >= 9:  # the coarse child waits for the climb: next to two children the climb loses a third
-                coarse = start_coarse([7], min(18.0, 0.3 * limit))
+                coarse = start_coarse([(7, None)], min(18.0, 0.3 * limit))
         best = _improve(instance, best, pause if milp_child else stop, poll=poll)
         _trace(f"after phase 1 {best['objective_value']}")
         if milp_child:
