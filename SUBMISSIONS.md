@@ -11,13 +11,14 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 | 3 | Testing | 2026-12-28 14:11 | `4ac6af0` | `251e9aa4-4953-4fcf-80f6-164db352292e` | `completed` | **`0.9915`** | Fixes for the Sub #2 regressions: `hoffman1993` `0.1382 → 1.0000` (both private instances at the reference), `wang2019_lmts` `0.6170 → 0.9173`, `stocksim2026` `0.9016 → 0.9061`; the other five unchanged. |
 | 4 | Testing | 2026-12-28 23:41 | `c57b38e` | `0c912feb-4aae-4b4a-8d0a-6a4371e91a8f` | `completed` | **`0.9919`** | Both portfolios rebuilt and the `hoffman1993` engine race. `stocksim2026` `0.9061 → 0.9343` (`large_2` `0.8933 → 0.9780`); `wang2019_lmts` `0.9173 → 0.8925`: `large_2` `0.9227 → 1.0904` but `large_1` `0.9067 → 0.6559`; the other six problem scores unchanged. |
 | 5 | Testing | 2026-12-29 00:26 | `9131efb` | `5611a47d-d131-4559-ae2e-d72ff4f88f0b` | `completed` | **`0.9995`** | `wang2019_lmts` only: the pipeline's exact phase now runs in a child that is killed at its deadline, so the MIP child keeps its time. `large_1` `0.6559 → 0.9585` (best so far), `large_2` `1.0904 → 0.9636`, `large_4` `0.9313 → 0.9369`; problem `0.9530` (`+0.0605`). The other seven scores unchanged. |
+| 6 | Testing | 2026-12-29 08:32 | `40226f3` | `3a33b89e-91a5-4715-943e-78ff557e123f` | `completed` | **`1.0019`** | `stocksim2026` only (`a72cab2` + `f6212cd`, described below): each MILP alone in turn, the fix-and-optimize steps aside for the child's plan, a third plan from v1's climb. `stocksim2026` `0.9343 → 0.9538`: `large_1` `0.9656 → 1.0177` (best so far), `large_2` `0.9780 → 0.9843`, `large_4` unchanged. The other seven scores unchanged. The team's first score above `1.0`. |
 
 ---
 
-## `stocksim2026`: each MILP gets its moment alone, and a third plan from a climb (commits `a72cab2`, `f6212cd`; not submitted)
+## `stocksim2026`: each MILP gets its moment alone, and a third plan from a climb (in Submission #6)
 
-- **Commits:** `a72cab2` and `f6212cd` (`stocksim2026` only; everything else is as in Submission #5). `pre-commit` clean; `ruff` reports no new findings (the ones the evolved solver always had remain).
-- **Status:** not submitted. Validated natively with both sandbox threads pinned to one physical core (the contended case, see below) and in Docker (2 vCPU / 4 GB).
+- Only `stocksim2026` changed; everything else is as in Submission #5. `pre-commit` clean; `ruff` reports no new findings (the ones the evolved solver always had remain).
+- **Commits:** `a72cab2` and `f6212cd`. **Status:** submitted as Submission #6 (results below). Validated natively with both sandbox threads pinned to one physical core (the contended case, see below) and in Docker (2 vCPU / 4 GB).
 - **Root cause, confirmed natively:** the evolved solver's whole-tree relaxed MILP phase (44 % of what is left, 20.9 s) is what makes it strong on some shapes, and its decisive plan appears between 18.5 s and 20 s of that box: with an 18-s box it is lost (`days8 206,970 -> 213,637`), and so is it whenever anything runs next to it (Submissions #4-#5, the MILP child on the other CPU: `213,637` on `days8`, `263,515` on `days9`). Threads do not matter (alone, 1 and 2 give the same plan); contention does. That is the mechanism behind `large_instance_1`: `1.0069` alone in Submission #2, `0.9656` (the child's plan) whenever the child ran next to it.
 - **The second cliff (`a72cab2` was not safe):** the Sub #1 MILP child finds its decisive plan in a root sub-MIP of HiGHS. With both CPUs to itself that happens 20 s into the solve (22 s on one thread); next to the fix-and-optimize it takes 27-29 s; nothing better follows for 45 s. No option moves the moment (`mip_heuristic_effort` 0 / 0.2 / 0.5, symmetry off: the same; `presolve off`: later and worse). `a72cab2` ran the fix-and-optimize next to the child until the end with a 26-s box, and on `days9` the same code gave `252,946` in one run and `254,805` in the next: the incumbent arrives right at the box's end and HiGHS overruns its limit inside a root round.
 - **Change (`solve.py`, `v1_milp.py`, `tree_lns.py`, new `subtree_lns.py`):**
@@ -45,6 +46,29 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.1 s), `days6 35,614`, `days7 49,029`, `days8 202,309`, `days9 252,826`, `d10n8 890,155`, `d10n12 757,908`, `stress_medium 1,288,362`, `d10n20 1,626,693`, `d11n10 2,422,745`, `stress_large 8,541,878`.
 
 - **What this cannot promise:** the judge's contention is inferred, not measured. **The child's cliff is narrower than it looks:** its plan lands about 3 s before the child is stopped, which is a margin of about 13 % on the judge's speed; if it does not land, `large_instance_2` falls back to the evolved solver's plan (Submission #2: `0.8383`) and the expected `0.977` becomes `0.85`. The other way round, the climb and the stepping aside cost the fix-and-optimize 13 s wherever the child's MILP runs but is useless: on `days9` that is `253,325` against Submission #5's `252,669` (`+0.26 %`), on `d9n20` and `d10n8` the climb more than pays for it. Expected if the private instances behave like the benchmarks: `large_instance_1` `0.9656 -> ~1.03` (if it is `days8`-like), `large_instance_2` `~0.977` (the child's plan with the descent instead of its own 20 s polish), `large_instance_4` about `+0.003`.
+
+---
+
+## Submission #6 — Testing Stage (`3a33b89e-91a5-4715-943e-78ff557e123f`)
+
+- **Submitted:** `2026-12-29 08:32 UTC+8` (`2026-12-29T00:32:27Z`; the CLI counted one submission left that day). **Completed:** `08:33 UTC+8` (79 s).
+- **Commit:** `40226f3` = Submission #5 + `a72cab2` + `f6212cd` (`stocksim2026`, described above); the other seven solvers are byte-identical to Submission #5.
+- **Overall Score: `1.001941`** (Submission #5 `0.999508`, `+0.0024`). The team's first score above `1.0`.
+
+| Problem | Problem Score (Δ vs #5) | Instance | Set | Instance Score | Δ vs #5 | best of #1-#5 |
+| --- | :---: | --- | :---: | :---: | :---: | :---: |
+| `stocksim2026` | **`0.9538`** (`+0.0195`) | `large_instance_1` | private | `1.0177` | `+0.0521` | `1.0069` (#2) |
+| | | `large_instance_2` | private | `0.9843` | `+0.0063` | `0.9851` (#1) |
+| | | `large_instance_4` | private | `0.8594` | `-0.0001` | `0.8595` (#4) |
+| | | `tiny_instance` | public | `1.0000` | `0` | — |
+| other seven | unchanged | | | | `0` | |
+
+#### Diagnostic Takeaways
+
+- **Both cliffs were passed on the judge.** The evolved solver kept its plan (`large_1 1.0177`, the best any submission has had on this instance) and the MILP child's plan landed (`large_2 0.9843`: above Submission #4's `0.9780`, a hair under Submission #1's `0.9851` from v1 alone with the whole minute). For the first time the two solvers' plans are both in the same minute, which is what the schedule was for. The judge behaves like the single lane here, not faster and not much slower.
+- **`large_1` is not quite `days8`.** Against the evolved solver's raw plan (Submission #2: `1.0069`) the fix-and-optimize and the polish took `1.06 %` off; on `days8` they take `2.2 %` (202,385 against 206,970). Either the bands need their second pass there (which the step-aside at 0.70 cuts off), or the instance rewards other bands.
+- **`large_4` is unchanged for the fifth submission running** (`0.8594`; `0.859-0.860` since Submission #2): the evolved plan with its subtrees is what scores there; nothing in this rework touches it. Together with `large_2` it is where the problem's distance to the leader (`1.077`) lives.
+- **Per-instance best over all six submissions:** `stocksim2026` `0.9541` (`+0.0003` on this), `wang2019_lmts` `0.9953` (`large_1 0.9585` #5, `large_2 1.0904` #4, `large_4 0.9369` #5), so `1.0072` overall is reachable with what already exists; the whole gap is the `wang2019_lmts` `large_1` / `large_2` trade-off.
 
 ---
 
