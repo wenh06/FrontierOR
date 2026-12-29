@@ -4031,13 +4031,11 @@ def solve(instance: dict, time_limit_s: int) -> dict:
             elif Ncur <= 15:
                 mip_allow = deadline - 0.25 - now
             elif Ncur <= 80:
-                # Few trips: the earlier schedule stays; the long run below has only been shown to pay on models
-                # with hundreds of trips (A2), and it costs the MIP child its seconds.
                 mip_allow = min(deadline - 0.25 - now, max(3.0, budget * 0.35))
             elif Ncur <= 400:
-                mip_allow = min(deadline - 0.25 - now, max(3.0, budget * 0.58))
+                mip_allow = min(deadline - 0.25 - now, max(3.0, budget * 0.40))
             elif Ncur <= 1200:
-                mip_allow = min(deadline - 0.25 - now, max(2.5, budget * 0.50))
+                mip_allow = min(deadline - 0.25 - now, max(2.5, budget * 0.35))
             elif Ncur <= 2500:
                 mip_allow = min(deadline - 0.25 - now, max(1.5, budget * 0.20))
             else:
@@ -4051,8 +4049,9 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                 # avoided; use a tiny wrapper object replacement.
                 global _MIP_ARR_TIMES_CACHE
                 _MIP_ARR_TIMES_CACHE = (arr_times, arr_counts)
-                # The exact phase may run up to 14 s past its limit (the cut round in progress then is where the
-                # big models improve), but never past 0.615 of the limit: the MIP child keeps its seconds.
+                # The exact phase may run up to 8 s past its limit (the cut round that is in progress then is
+                # where the big models improve), but never into the time the MIP child needs afterwards.
+                child_reserve = max(15.0, budget * 0.42)
                 cand_snap, cand_obj, proved_optimal = solve_mip(
                     ctx_local,
                     routes,
@@ -4065,7 +4064,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                     best_obj,
                     mip_end - time.monotonic(),
                     deadline - 0.12,
-                    kill_at=min(mip_end + 14.0, t0 + 0.615 * T),
+                    kill_at=min(mip_end + 8.0, deadline - 0.25 - child_reserve),
                 )
                 if cand_snap is not None and cand_obj is not None:
                     if best_obj is None or cand_obj < best_obj:
@@ -4124,9 +4123,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
                 break
 
         # The MIP child starts from the pipeline's trips and runs until the deadline; its plan is re-verified
-        # here, and the cheaper of the two verified solutions wins. Its result follows its warm start far more
-        # than its seconds: started from the heuristic's trips before the exact phase, with 47 s, it ended 7-12 %
-        # above what it reaches from the exact phase's trips with 13 s (benchmarks A2 and S4).
+        # here, and the cheaper of the two verified solutions wins.
         handles = []
         if best_sol is not None and best_sol["trips"]:
             left = hard - time.monotonic()
