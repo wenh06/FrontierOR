@@ -19,6 +19,40 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ---
 
+## `stocksim2026`: the coarse-tree child with few items up to eight days (after the Testing stage; for Stage 1)
+
+- **Commit:** `0822d68`. Only `solve.py` of `stocksim2026` changed; no submission (the Testing stage is closed, Stage 1 opens 2027-01-04). `pre-commit` clean.
+- **Why.** Submission #10 left two readings of `large_4` (`0.8603`): an 8-day tree of at most 4,500 node-items (17 items or fewer), or one whose coarse plan is no better than its evolved plan. A fuzzer over that box (40 shapes, 4-8 days, degenerate parameters: leads 0-4, shelf lives 1-12, packs 1-8, minimum orders 1-8, express surcharges -2..+6) found the class it must belong to. On 20 of the 40 shapes ("sick": the pipeline 10-35 % above the dual bound of the relaxed whole-tree MILP after 180 s) the whole-tree MILP child never lands in its minute, the climb and the fix-and-optimize gain nothing, and the coarse MILP on the tree without its last two levels lands 1-15 % below everything; on the other 20 ("healthy": within 3.3 % of that bound) the coarse plan is always dearer and the climb is worth 0-0.3 %, the fix-and-optimize before the pause 0-0.6 %. No parameter tells the two apart; days >= 5 is necessary.
+- **What.** Up to eight days with at most `_COARSE_FROM` (4,500) node-items the coarse child takes the climb's place: depth days-2 in a 20-s box, next to the MILP child with nothing else running until 0.64 of the limit; fix-and-optimize until the pause (0.70); the MILP child's window (0.70-0.84) as before; then the coarse plan is polished by the descent and fix-and-optimize resumes to the end. Every coarse child up to eight days - this path and the 4,500-12,000 path of Submission #10 - accepts a raw plan within 30 % of the best plan (`_COARSE_SLACK_SHALLOW`) instead of 8 %: raw plans 15-31 % above the best descend 4-15 % below it, and the 8 % threw exactly those away. A plan that arrives less than 3 s before the pause is left for after the MILP child's window, so no descent runs in it. Why 20 s and not 12: with the second CPU shared with the MILP child the coarse MILP runs at half speed, and on the hardest sick shape (15 items) HiGHS's first feasible plan - the good one - comes 22 s into the box; a 12-s box lands nothing there and loses 4 % on another.
+- **Benchmarks** (60 s; HEAD and this alternating in the same lane, one physical core = both hyperthreads per run, as in the sandbox; the paired columns are what count - HEAD against its own recorded values differs by up to 4.7 % on paths nothing touched, and three repeats of HEAD on one shape gave 194,012 / 194,174 / 205,948).
+
+| Shape (days x items, node-items) | HEAD, same lane | This | |
+| --- | ---: | ---: | :---: |
+| `fz037` 8x15, 3,825 | 1,297,005 | **1,110,717** | `-14.4 %` |
+| `fz004` 8x16, 4,080 | 240,264 | **210,702** | `-12.3 %` |
+| `fz028` 6x16, 1,008 | 73,394 | **65,603** | `-10.6 %` |
+| `fz016` 7x31, 3,937 | 671,466 | **627,331** | `-6.6 %` |
+| `fz026` 6x56, 3,528 | 295,423 | **275,661** | `-6.7 %` |
+| `fz038` 6x47, 2,961 | 550,577 | **519,414** | `-5.7 %` |
+| `fz012` 6x39, 2,457 | 367,625 | **347,826** | `-5.4 %` |
+| `fz032` 8x9, 2,295 | 566,545 | **537,563** | `-5.1 %` |
+| `fz034` 5x98, 3,038 | 167,111 | **160,282** | `-4.1 %` |
+| `fz039` 8x9, 2,295 | 410,025 | **394,084** | `-3.9 %` |
+| `fz002`, `fz005`, `fz033` | | | `-3.5 .. -3.3 %` |
+| `fz022`, `fz014`, `fz017` | | | `-2.9 .. -2.6 %` |
+| `fz010`, `fz006` | | | `-1.6 %`, `-1.2 %` |
+| `fz015` | 1,040,983 | 1,040,983 | `0` |
+| `fz030` 8x9 | 607,559 | 628,552 | `+3.5 %` (the climb and 14 s of fix-and-optimize beat the coarse plan there: its raw plan is +31 % even after 12 s alone) |
+| 20 healthy fuzz shapes | | | identical on 15; `fz029 -2.4 %`, `fz023 -2.9 %`, `fz024 -0.8 %`, `fz025 +4.2 %` once and identical in three repeats |
+| `days8_items8`, `w8n12`, `w8n16`, `w8n08` | 208,279 / 172,973 / 321,919 / 112,631 | 205,833 / 168,030 / 321,919 / 112,631 | `-1.2 %`, `-2.9 %`, `0`, `0` |
+| `w7n024`, `w8n47`, `w7n100` (wide path, 30 % slack) | 261,760 / 909,341 / 463,150 | 257,280 / 899,342 / 461,187 | `-1.7 %` (three repeats identical), `-1.1 %`, `-0.4 %` |
+| `w8n20`, `w8n24`, `w8n32`, `w8n40`, `w6n080`, `w6n150`, `w7n036/040/060/090`, `days9`, `d9n20`, `stress_medium` | | | unchanged (`w6n080 +0.9 %` once, identical in three repeats) |
+
+- **Docker** (2 vCPU, 4 GB, 60 s): `fz037 1,110,717` (55.0 s), `fz004 210,702` (55.2 s), `fz036 202,640` (55.1 s), `w7n024 257,280` (55.2 s), `days8 204,039` (55.1 s), all feasible and as natively; `frontieror test --docker` 12 of 12 (`tiny 87`).
+- **What it cannot promise.** `large_4` may be a `fz030` (the only sick shape that loses), or healthy, in which case nothing moves. The sick shapes stay 10-30 % above the 180-s dual bound after this; the bound is loose on most of them (the 180-s MILP's own plan is dearer than the pipeline on 12 of 20), and the confirmed remaining gaps (`fz012 -9.2 %`, `fz038 -7.0 %`, `fz028 -5.5 %` against better 180-s plans) need a method, not a schedule. The reproduction set (`tmp/sub3_fix/stocksim/fuzz/`) and `tmp/stocksim2026-brief-2-for-gemini.md` are ready for the next review.
+
+---
+
 ## `stocksim2026`: each MILP gets its moment alone, and a third plan from a climb (in Submission #6)
 
 - Only `stocksim2026` changed; everything else is as in Submission #5. `pre-commit` clean; `ruff` reports no new findings (the ones the evolved solver always had remain).
