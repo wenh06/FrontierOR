@@ -101,6 +101,9 @@ _EVOLVED_NO_MIP = False
 _COARSE_SLACK = 1.08  # a coarse plan is polished when its cost is within this factor of the best plan so far
 _BUILD_S = 4.0  # next to the child's MILP a shorter climb is not worth polishing (2.5 s: +0.9 % on one benchmark)
 _WIDE_ITEMS = 25  # from this many items on a second coarse MILP, one level shallower, runs next to the first
+# From this many node-items on, up to eight days, the coarse-tree child takes the place of the whole-tree MILP
+# child: there that MILP finds nothing (benchmarks with 20-47 items) and the coarse plan is 2-4 % cheaper.
+_COARSE_FROM = 4_500
 # Beyond this many node-items nothing in the portfolio moves the evolved plan (12-16 day trees with 245,000-655,000:
 # coarse plans 4-13 % above it, subtrees 0.01 %), so the evolved solver gets the minute to itself.
 _HUGE_NODE_ITEMS = 150_000
@@ -2479,7 +2482,20 @@ def _coarse_plan(days: int, n_items: int) -> list[tuple[int, float | None]]:
     seven-day model is the best). No rule on the size tells the two apart, so from `_WIDE_ITEMS` on both
     depths run, one after the other in the same child; from nine days on the one with at most 3,500 node-items
     goes first, because the fix-and-optimize only leaves it half of the box.
+
+    Up to eight days with 4,500-12,000 node-items (the trees where the whole-tree MILP finds nothing) the tree
+    without its last two levels goes first: 63 nodes at the most solve within their box, and the plan, expanded
+    and repaired, lands 2-4 % below everything else (20-47 items). Then one level deeper when that still fits
+    (127 nodes and at most 4,500 node-items: the best depth with 32 items, nothing at all with 47), else one
+    shallower. More box does not help these models: 20 and 45 s give the same plan.
     """
+    nodes_items = ((1 << days) - 1) * n_items
+    if days <= 8 and _COARSE_FROM < nodes_items <= 12_000:
+        deeper = days - 1
+        second = deeper if ((1 << deeper) - 1) * n_items <= _COARSE_FROM else days - 3
+        if second < 4:
+            return [(days - 2, None)]
+        return [(days - 2, 16.0), (second, 10.0)]
     top = min(7, days - 1)
     if n_items < _WIDE_ITEMS or top - 1 < 4:
         return [(top, None)]
@@ -2517,7 +2533,8 @@ def solve(instance: dict, time_limit_s: int) -> dict:
     tree only, with nothing but the coarse leaves' express orders below them, repaired and polished here with
     the descent. On benchmarks with 9-12 days it lands 1-5 % below everything else; the child reports every
     incumbent expanded and repaired, and each one within 8 % of the best plan so far gets its polish. Where the
-    MILP child solves no MILP (more than 12,000 node-items) the coarse child is there at any number of days:
+    MILP child solves no MILP (more than 12,000 node-items, or up to eight days from 4,500 node-items on) the
+    coarse child is there at any number of days:
     on a wide tree of eight days or less nothing else would run at all, and the solver used to return the
     evolved plan after half a minute. With many items it solves two depths one after the other (`_coarse_plan`).
     Beyond `_HUGE_NODE_ITEMS` the evolved plan is returned as it is.
@@ -2570,7 +2587,7 @@ def solve(instance: dict, time_limit_s: int) -> dict:
 
     # v1_milp.py solves a MILP only up to 12,000 node-items; on bigger trees it climbs for the whole minute
     # itself and the fix-and-optimize needs every second next to it.
-    milp_child = nodes_items <= 12_000
+    milp_child = nodes_items <= 12_000 and not (days <= 8 and nodes_items > _COARSE_FROM)
     # The Sub #1 MILP child only where it solves a MILP; on bigger trees its climb from zero orders is worth
     # less than the CPUs it takes next to the coarse-tree child.
     child = _start_child("v1_milp.py", instance, min(50.0, 0.8 * limit), threads=1, extra=[]) if milp_child else None
