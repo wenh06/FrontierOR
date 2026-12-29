@@ -4,10 +4,18 @@ Model (symmetry free, no vehicle index):
     y[t, k]  integer, number of shuttles leaving on route k at minute t.
     b[t,k,p] passengers boarding at minute t on route k for stop position p (cost w_wait*t + w_ride*ride_p).
     -cap*y + sum_p b <= 0                                 one trip carries at most `capacity` passengers
-    sum_k sum_{tau in [s-dur_k+1, s]} y[tau,k] <= M        interval-graph cliques: a trip multiset fits in M
-                                                           identical shuttles iff this holds at every minute s
+    sum_k sum_{tau in [s-dur_k+1, s]} y[tau,k] <= M        active shuttles: interval-graph cliques, one row per
+                                                           minute s. A trip multiset fits in M identical shuttles
+                                                           iff this holds at every minute.
+  or, when the clique rows would have more than SPARSE_FROM_NNZ nonzeros, the same cliques as a flow balance with
+  two nonzeros per y (the dense rows made HiGHS's presolve take 16-43 s on the benchmarks):
+    a[t] - a[t-1] - sum_k y[t,k] + sum_k y[t-dur_k,k] = 0, 0 <= a[t] <= M
+  Small models keep the clique rows: they presolve in about a second and HiGHS finds improvements with them that
+  it does not find with the flow rows (benchmark S4 improves 8-11 % with the cliques, never with the flow rows).
     Q[t,j] = Q[t-1,j] + arr[t,j] - boarded[t,j] >= 0, Q[T,j] = 0   exact passenger conservation per destination
 
+Routes that a dominating route covers (same demanded stops, no longer ride times, no longer duration) are left
+out: any trip on them can run on the dominating route at no higher cost. The warm start's routes always stay.
 Trips are handed back to the parent, which re-verifies them independently.
 """
 
@@ -29,6 +37,7 @@ MAX_DENSE_CELLS = 40_000_000
 MAX_PAIRS = 3_000_000
 MAX_NONZEROS = 8_000_000
 B_INTEGER_LIMIT = 25_000
+SPARSE_FROM_NNZ = 600_000  # from this many nonzeros in the clique rows, they become the flow balance instead
 
 
 def eval_trips(instance: dict, trips: list[dict]) -> int | None:
@@ -149,16 +158,29 @@ def _first_arrival(arr: np.ndarray) -> int:
 class _Model:
     """The assembled MIP plus the column bookkeeping needed to warm start it and read trips back."""
 
-    def __init__(self, lp: highspy.HighsLp, first: int, y_cols: list[np.ndarray], b_cols: list[np.ndarray]):
+    def __init__(
+        self,
+        lp: highspy.HighsLp,
+        first: int,
+        y_cols: list[np.ndarray],
+        b_cols: list[np.ndarray],
+        sizes: tuple[int, int, int, int],
+        durations: dict[int, int],
+    ):
         self.lp = lp
         self.first = first
         self.y_cols = y_cols  # per route: (num_t,) y column or -1
         self.b_cols = b_cols  # per route: (num_t, P) b column or -1
         self.num_col = lp.num_col_
+        self.sizes = sizes  # (ny, nb, nq, na)
+        self.durations = durations  # route -> duration, for the active-shuttle columns of a warm start
 
 
-def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
-    """Assembles the aggregate MIP; None when the instance is empty or too large for the time-expanded model."""
+def build_model(instance: dict, deadline: float | None = None, keep: tuple[int, ...] = ()) -> _Model | None:
+    """Assembles the aggregate MIP; None when the instance is empty or too large for the time-expanded model.
+
+    `keep`: routes that must stay in the model although another route dominates them (the warm start uses them).
+    """
     arr = _arrivals_matrix(instance)
     if arr is None or not arr.any():
         return None
@@ -180,9 +202,21 @@ def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
     cons_row[:, dem_stops] = np.arange(n_dem * num_t, dtype=np.int64).reshape(n_dem, num_t).T
 
     per_route = []
+    allowed: set[int] | None = None
+    try:  # the pipeline's own route pruning: exact, and only for catalogues of at most 1,500 distinct routes
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import solve as pipeline
+
+        allowed = {int(k) for k in pipeline.build_routes(instance, total, arr.shape[1], cap)[1]} | set(keep)
+    except Exception:
+        allowed = {int(k) for k in keep}
     for k, rt in enumerate(routes):
         stops = np.asarray(rt["stops"], dtype=np.int64)
         if not np.any(total[stops] > 0):
+            continue
+        if k not in allowed:
             continue
         cum_stops = cum[:, stops]  # (num_t, P)
         max_board = np.minimum(cap * fleet_size, cum_stops.sum(axis=1))
@@ -219,7 +253,9 @@ def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
     b_cols: list[np.ndarray | None] = [None] * len(routes)
 
     # Pass 1: y columns (all y first, so integrality is three contiguous blocks).
-    nnz_est = sum(len(info["dt"]) * (1 + info["dur"]) for info in per_route)
+    clique_nnz = sum(len(info["dt"]) * (1 + info["dur"]) for info in per_route)
+    sparse = clique_nnz > SPARSE_FROM_NNZ
+    nnz_est = clique_nnz if not sparse else sum(2 * len(info["dt"]) for info in per_route)  # fleet rows
     if nnz_est > MAX_NONZEROS:
         return None
     ny = 0
@@ -236,13 +272,24 @@ def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
         rows.append(info["cap_rows"])
         cols.append(y_ids)
         vals.append(np.full(n_p, -float(cap)))
-        # +y in clique rows dt .. dt+dur-1 (clipped to the horizon)
-        offsets = np.arange(info["dur"], dtype=np.int64)
-        clique = dt_pairs[:, None] + offsets[None, :]
-        keep = clique < num_t
-        rows.append(clique_base + clique[keep])
-        cols.append(np.repeat(y_ids, info["dur"])[keep.ravel()])
-        vals.append(np.ones(int(keep.sum())))
+        if sparse:
+            # -y[t, k] leaves at t; +y[t, k] in row t + dur, where the shuttle is back (clipped to the horizon)
+            rows.append(clique_base + dt_pairs)
+            cols.append(y_ids)
+            vals.append(np.full(n_p, -1.0))
+            fwd = dt_pairs + info["dur"]
+            inside = fwd < num_t
+            rows.append(clique_base + fwd[inside])
+            cols.append(y_ids[inside])
+            vals.append(np.ones(int(inside.sum())))
+        else:
+            # +y in clique rows dt .. dt+dur-1 (clipped to the horizon)
+            offsets = np.arange(info["dur"], dtype=np.int64)
+            clique = dt_pairs[:, None] + offsets[None, :]
+            inside = clique < num_t
+            rows.append(clique_base + clique[inside])
+            cols.append(np.repeat(y_ids, info["dur"])[inside.ravel()])
+            vals.append(np.ones(int(inside.sum())))
         cost_parts.append(np.zeros(n_p))
         ub_parts.append(np.minimum(fleet_size, info["max_board"]).astype(np.float64))
 
@@ -287,7 +334,20 @@ def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
         cost_parts.append(np.zeros(nq))
         ub_parts.append(cum[:-1, dem_stops].T.ravel().astype(np.float64))
 
-    n_col = ny + nb + nq
+    # Pass 4: active shuttles a[t] in [0, M] for every minute (a[-1] = 0); only with the flow balance rows.
+    na = num_t if sparse else 0
+    if na:
+        a_ids = ny + nb + nq + np.arange(na, dtype=np.int64)
+        rows.append(clique_base + np.arange(na))
+        cols.append(a_ids)
+        vals.append(np.ones(na))
+        rows.append(clique_base + np.arange(1, na))
+        cols.append(a_ids[:-1])
+        vals.append(-np.ones(na - 1))
+        cost_parts.append(np.zeros(na))
+        ub_parts.append(np.full(na, float(fleet_size)))
+
+    n_col = ny + nb + nq + na
     if nnz_est + 2 * nb + 2 * nq > MAX_NONZEROS:
         return None
     matrix = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_row, n_col)).tocsc()
@@ -299,15 +359,20 @@ def build_model(instance: dict, deadline: float | None = None) -> _Model | None:
     lp.col_lower_ = np.zeros(n_col)
     lp.col_upper_ = np.concatenate(ub_parts)
     rhs = arr[first:, dem_stops].T.ravel().astype(np.float64)
-    lp.row_lower_ = np.concatenate([np.full(n_cap, -highspy.kHighsInf), np.full(num_t, -highspy.kHighsInf), rhs])
-    lp.row_upper_ = np.concatenate([np.zeros(n_cap), np.full(num_t, float(fleet_size)), rhs])
+    if sparse:  # flow balance rows are equalities; the shuttles in flight are bounded by their columns
+        fleet_lower, fleet_upper = np.zeros(num_t), np.zeros(num_t)
+    else:
+        fleet_lower, fleet_upper = np.full(num_t, -highspy.kHighsInf), np.full(num_t, float(fleet_size))
+    lp.row_lower_ = np.concatenate([np.full(n_cap, -highspy.kHighsInf), fleet_lower, rhs])
+    lp.row_upper_ = np.concatenate([np.zeros(n_cap), fleet_upper, rhs])
     lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
     lp.a_matrix_.start_ = matrix.indptr.astype(np.int32)
     lp.a_matrix_.index_ = matrix.indices.astype(np.int32)
     lp.a_matrix_.value_ = matrix.data
     b_type = highspy.HighsVarType.kInteger if nb <= B_INTEGER_LIMIT else highspy.HighsVarType.kContinuous
-    lp.integrality_ = [highspy.HighsVarType.kInteger] * ny + [b_type] * nb + [highspy.HighsVarType.kContinuous] * nq
-    return _Model(lp, first, y_cols, b_cols)  # type: ignore[arg-type]
+    lp.integrality_ = [highspy.HighsVarType.kInteger] * ny + [b_type] * nb + [highspy.HighsVarType.kContinuous] * (nq + na)
+    durations = {info["k"]: info["dur"] for info in per_route}
+    return _Model(lp, first, y_cols, b_cols, (ny, nb, nq, na), durations)  # type: ignore[arg-type]
 
 
 def _column_of(model: _Model, route: int, dt: int, pos: int | None) -> int:
@@ -335,6 +400,17 @@ def warm_start_vector(model: _Model, instance: dict, trips: list[dict]) -> list[
             if b_col < 0:
                 return None
             vec[b_col] += float(q)
+    ny, nb, nq, na = model.sizes
+    if na:
+        # active shuttles after each minute: a[t] is the sum of y over the trips in flight at t
+        active = np.zeros(na)
+        for k, dur in model.durations.items():
+            y_row = model.y_cols[k]
+            for dt in np.nonzero(y_row >= 0)[0]:
+                y_t = vec[int(y_row[dt])]
+                if y_t > 0:
+                    active[dt : min(na, dt + dur)] += y_t
+        vec[ny + nb + nq :] = active.tolist()
     return vec
 
 
@@ -399,7 +475,7 @@ def solve(
     solution is written there as soon as it is found (see _IncumbentWriter).
     """
     start = time.monotonic()
-    model = build_model(instance, deadline=start + 0.35 * budget_s)
+    model = build_model(instance, deadline=start + 0.35 * budget_s, keep=tuple({int(tr["route"]) for tr in warm_trips or []}))
     if model is None:
         return None
     rem = budget_s - (time.monotonic() - start)
