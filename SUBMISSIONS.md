@@ -72,6 +72,50 @@ Walls 46-57 s. Docker, 2 vCPU, 60 s, all feasible, slowest 57.3 s: `tiny 87` (2.
 
 ---
 
+## `stocksim2026`: a fourth plan from the coarse-tree MILP (not submitted)
+
+- **Commit:** `e14b1a2` (`stocksim2026` only; everything else is as in Submission #6): new `coarse_milp.py`, `solve.py`. `pre-commit` clean, `ruff` clean on the new file.
+- **Status:** not submitted. Validated natively with both sandbox threads pinned to one physical core and in Docker (2 vCPU / 4 GB).
+- **Idea.** The whole-tree relaxed MILP is out of reach on big trees (`v1_milp.py` stops at 12,000 node-items) and needs 20 s of HiGHS time for its decisive plan on small ones. But the top levels of the tree are what decide the plan. So solve the relaxed MILP on the **top seven days only** (127 x items node-items, whatever the size of the tree) and keep its orders: on the levels it planned, plus, below them, the same fill-in everywhere - no regular orders (an order at the last coarse level cannot arrive in time, and an item with a lead of seven days or more is never ordered at all) and the express orders of the coarse leaf repeated at every node under it. The plan is repaired to feasibility with the exact evaluator and polished with the evolved descent, which builds the rest. The descent is where it pays: from the expanded plan it lands in a basin 2-6 % below the one it reaches from the evolved solver's plan.
+- **Evidence for the idea, alone on two real cores, one 20-s coarse MILP and one descent (3.5 s)** ("Sub #6" is the Submission #6 solver in the single lane; "descent" is the polished coarse plan before any fix-and-optimize):
+
+| shape | Sub #6 | coarse 7 days | coarse 8 days | coarse 6 days | coarse 5 days |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `days9_items8` (T=9, N=8) | 253,325 | **251,200** | — | 253,874 | — |
+| `d9n20` (T=9, N=20) | 784,480 | **760,876** | — | 763,839 | — |
+| `stress_medium` (T=9, N=12) | 1,289,996 | 1,302,365 | — | — | — |
+| `d10n8` (T=10, N=8) | 892,223 | **867,022** | 876,686 | 873,050 | 879,150 |
+| `d10n12` (T=10, N=12) | 760,778 | 745,923 | **739,562** | 748,297 | — |
+| `d10n20` (T=10, N=20) | 1,628,650 | 1,639,995 | 1,682,030 | — | — |
+| `d11n10` (T=11, N=10) | 2,423,331 | **2,294,038** | 2,430,405 | 2,289,319 | 2,300,379 |
+| `stress_large` (T=12, N=20) | 8,542,110 | **8,341,669** | 8,554,078 | 8,388,053 | 8,444,543 |
+
+  Seven days is the best depth on five of eight shapes and never far from the best; 8-9 days are back at the plateau on the 11- and 12-day trees. With a 10-s box the coarse MILP is not there yet on the big shapes (the decisive incumbent comes 13-21 s in), so the box stays long.
+- **Change (`solve.py`, new `coarse_milp.py`):**
+  1. `coarse_milp.py` solves the shallow MILP with `v1_milp._solve_milp` and expands, repairs and writes **every improving incumbent the moment HiGHS finds it**, so a stopped child has already delivered.
+  2. From nine days on, the parent starts it as a fourth child and gives each of its plans that is within 8 % of the best plan a 3-s descent (`_COARSE_SLACK`); a plan the descent makes cheaper becomes the plan the fix-and-optimize works on.
+  3. Where `v1_milp.py` solves no MILP (more than 12,000 node-items), its child only climbed from zero orders; that climb is worth less than the CPU next to the coarse child, so there is no `v1_milp.py` child any more on big trees and the coarse child gets a 27-s box right after the evolved solver.
+  4. Where `v1_milp.py` does solve a MILP (up to 12,000 node-items), the coarse child starts after the climb (next to two children the climb loses a third of its work: `stress_medium 1,299,435` against `1,289,996`) with a 15-s box; the MILP child's step-aside at 0.70 of the limit stays.
+  5. Up to eight days nothing changes.
+- **Evidence, both sandbox threads on one physical core, 60 s, walls 54-57 s** ("Sub #6" is its solver in the same lane):
+
+| instance | shape | Sub #6 | new | run 2 | where the change comes from |
+| --- | --- | ---: | ---: | ---: | --- |
+| `days9_items8` | T=9, N=8 | 253,325 | **251,200** | 251,200 | coarse plan 262,542 -> descent 251,200; the MILP child's plan (254,299) no longer matters here |
+| `stress_medium` | T=9, N=12 | 1,289,996 | 1,289,996 | 1,289,996 | the coarse plan is the zero-order baseline here; the climb wins as before |
+| `d10n8` | T=10, N=8 | 892,223 | **876,231** | 876,231 | coarse plan 904,001 -> descent -> subtrees |
+| `d9n20` | T=9, N=20 | 784,480 | **760,628** | 760,628 | coarse plan 768,503 -> descent 760,628 |
+| `d10n12` | T=10, N=12 | 760,778 | **742,007** | 742,007 | coarse plan 769,992 -> descent 742,111 |
+| `d10n20` | T=10, N=20 | 1,628,650 | 1,636,529 | 1,636,529 | the only loss: the v1 climb child that used to seed the descent is gone; the coarse plan 1,667,465 descends to 1,637,767 |
+| `d11n10` | T=11, N=10 | 2,423,331 | **2,293,374** | 2,293,374 | coarse plan 2,429,751 -> descent and subtrees 2,292,073 -> polish |
+| `stress_large` | T=12, N=20 | 8,542,110 | **8,340,703** | 8,340,536 | coarse plan 8,585,153 -> descent and subtrees 8,371,595 -> polish |
+| `days6`, `days7`, `days8_items8` | | 35,614 / 49,029 / 202,385 | same | same | unchanged path |
+
+- **Docker (2 vCPU / 4 GB, 60 s), all twelve feasible, slowest wall 57.3 s:** `tiny 87`, `days6 35,614`, `days7 49,029`, `days8 202,309`, `days9 251,200`, `d10n8 876,231`, `d10n12 741,205`, `stress_medium 1,288,653`, `d10n20 1,637,135`, `d11n10 2,291,745`, `stress_large 8,337,001`, `d9n20 760,628`.
+- **What this cannot promise:** the depth (seven days) and the slack (8 %) are benchmark-driven; on a tree where the decisive orders sit in the bottom levels the coarse plan is only its top and the fix-and-optimize has lost some of its time to it. On big trees the `v1_milp.py` child is gone, which costs `d10n20` half a percent. On the shapes where the MILP child runs, three processes share the two CPUs until 0.70 of the limit, so the MILP child's plan lands later than in Submission #6 (it still has the step-aside to itself from there). If `large_instance_4` has nine days or more, this is the first change that touches it; if it has eight or fewer, nothing changes there.
+
+---
+
 ## `wang2019_lmts`: the exact phase of the pipeline in a killable child (in Submission #5)
 
 - **Commit:** `f7436ca` (`wang2019_lmts` only; everything else is as in Submission #4). `ruff` / `pre-commit` clean, `pytest -q tests` 15/15.
