@@ -19,6 +19,34 @@ Team **Revenger** (`main` track). All timestamps use **UTC+8** (Beijing time).
 
 ---
 
+## `stocksim2026`: the models' switch and fee rows by volume, and the root's regular orders without lead time (after the Testing stage; for Stage 1)
+
+- **Commit:** `829e752`. Only `v1_milp.py` and `tree_lns.py` of `stocksim2026` changed (the whole-tree, coarse and band models); no submission. `pre-commit` clean. Found by the second external review of the fuzz reproduction (`tmp/stocksim2026-brief-2-for-gemini.md`), checked against the source before anything was changed.
+- **Three defects.**
+  1. The express-day switch was `sum_j e[b,j] <= (sum_j max_e_j) * v_exp[b]`, a pack count against the sum of the per-item bounds. The same integer set as a row by volume, but in the relaxation `v_exp` at 1/N paid 1/N of the express fee and used 1/N of a path's express days. Now one row, `sum_j pv_j e[b,j] <= exp_cap * v_exp[b]`, which is the day's capacity and its switch at once.
+  2. The supplier fee row was the same against the sum of the order bounds; now by volume against the day's regular capacity. The rebate packs are bounded by what the day admits.
+  3. The root's inventory row dropped the regular order of an item with lead 0, which the exact evaluator books the same day. Only our fuzzer draws lead 0 (31 of its 40 shapes); the public instances have leads of 1 and more.
+- **Whole-tree relaxed MILP, alone, 40 s, one thread** (six degenerate shapes): the bound moves 1-3 % (fz039 +13.6 %), the first incumbent comes at 0.5-3 s and is poor in both models, and stays the only one for the root's whole life. On `fz012` and `fz038` the second incumbent is far better with the new rows (372,610 -> 336,648 at 31.5 s; 610,799 -> 503,317 at 21.4 s) - too late for the pipeline's child, which is stopped at 54 s on half a CPU.
+- **The pipeline, paired on 61 shapes** (HEAD `0822d68` against this, same lanes): the 20 degenerate shapes -1.3 % more (17 better: `fz030 628,552 -> 570,035`, `fz038 -3.7 %`, `fz015 -3.5 %`, `fz014 -3.3 %`, `fz032 -3.1 %`; `fz004 210,702 -> 228,598` and `fz037 +0.9 %` worse: the descent from the new raw plan lands in a worse basin there); the 20 healthy ones -0.56 % (one at +0.5 %); every wide 8-day shape better or level (`w8n40 -3.5 %`, `w7n100 -1.5 %`); `d10n20 1,608,315`, its best ever; `days9 -0.2 %`; `d9n20`, `stress_medium` level.
+- **Official-style shapes inside `large_4`'s box** (16 shapes from the stress generator's own distributions, 5-8 days, at most 4,500 node-items; the previous solver `54d00fb`, this, and the strict model alone for 180 s on two threads):
+
+| Shape (days x items) | `54d00fb` | This | Strict MILP, 180 s: best plan / bound | This vs the best plan |
+| --- | ---: | ---: | --- | ---: |
+| `of006` 8x16, 4,080 | 394,392 | **380,098** | none / 361,628 | - |
+| `of014` 8x10, 2,550 | 390,880 | **369,519** | none / 325,879 | - |
+| `of015` 8x9 | 201,021 | **186,121** | 185,267 / 177,405 | `+0.5 %` |
+| `of013` 8x15 | 364,700 | **354,667** | 349,082 / 338,009 | `+1.6 %` |
+| `of005` 6x14 | 125,061 | **116,111** | 116,019 / 107,163 | `+0.1 %` |
+| `of001` 7x30 | 590,121 | **570,187** | none / 537,509 | - |
+| `of002`, `of003`, `of007`, `of011` | | -0.1 .. +0.3 % | solved: **optimal** or within 0.3 % | |
+| `of000`, `of004`, `of008`, `of009`, `of010`, `of012` | | same | **optimal** | `0` |
+
+  Six shapes 2.8-7.4 % cheaper than the solver of Submission #10, all of them eight days or 14 items and more - `large_4`'s kind. Where the strict model found a plan, this is within 0.1-1.6 % of it; the 5-13 % distances to its bound are on the shapes where it found none or did not converge. `of014` (eight days, ten items, no feasible plan in 180 s, bound 13 % below ours) is the closest known analogue of `large_4` (reference 14 % below ours).
+- **Docker** (2 vCPU, 4 GB, 60 s): `of006 380,098` (55.3 s), `of014 369,519` (55.2 s), `fz037 1,121,243` (55.2 s), `w8n24 470,975` (55.2 s), `d9n20 760,637` (55.6 s), all as natively; `frontieror test --docker` 12 of 12.
+- **What the same round settled.** (a) The true gap on the two smallest degenerate shapes, strict model alone for ten minutes: `fz022` best 92,697 against bound 90,327 (ours 93,888: 1.3 % above the best plan), `fz028` best 63,596 against 59,344 (ours 65,603: 3.1 %). The 10-35 % over the relaxed bound were mostly slack. (b) Re-optimising one item exactly over the whole tree with the others pinned (the upper bound of any per-item DP), one sweep from the final plans: 0.2-0.9 %. The remaining gap is not per item. (c) The fuzzer's parameter ranges differ from the official generator's (leads 0-4 against 1..days-1, packs 1-8 against 2-6), so its "sick" class is not `large_4`'s proof; the official-style set above is the reference to watch.
+
+---
+
 ## `stocksim2026`: the coarse-tree child with few items up to eight days (after the Testing stage; for Stage 1)
 
 - **Commit:** `0822d68`. Only `solve.py` of `stocksim2026` changed; no submission (the Testing stage is closed, Stage 1 opens 2027-01-04). `pre-commit` clean.
