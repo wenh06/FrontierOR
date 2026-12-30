@@ -129,8 +129,8 @@ class TreeModel:
                 row([(Q[b, j], pv[j]) for j in range(N) if maxq[b, j] > 0], -inf, reg_cap[t])
             self.V[b] = var(w * float(d["express_fee"]) if E > 0 else 0.0, 0, 1 if E > 0 else 0, True)
             if maxe[b].sum() > 0:
-                row([(Ev[b, j], pv[j]) for j in range(N) if maxe[b, j] > 0], -inf, exp_cap[t])
-                row([(Ev[b, j], 1) for j in range(N) if maxe[b, j] > 0] + [(self.V[b], -maxe[b].sum())], -inf, 0)
+                # the switch and the capacity in one row, by volume (see v1_milp.py)
+                row([(Ev[b, j], pv[j]) for j in range(N) if maxe[b, j] > 0] + [(self.V[b], -exp_cap[t])], -inf, 0)
             for s in range(S):
                 js = [j for j in sup_items[s] if maxq[b, j] > 0]
                 if not js:
@@ -139,15 +139,16 @@ class TreeModel:
                 z = var(w * float(sups[s]["fee"]), 0, 1, True)
                 self.Z[(b, s)] = z
                 st = [(Q[b, j], 1) for j in js]
-                row([*st, (z, -max_s)], -inf, 0)
+                row([(Q[b, j], pv[j]) for j in js] + [(z, -reg_cap[t])], -inf, 0)
                 rebate, thr = int(sups[s]["rebate"]), int(sups[s]["threshold"])
                 if rebate > 0 and max_s >= thr:
                     wr = var(0, 0, 1, True)
-                    r = var(-w * rebate, 0, max_s, False)
+                    max_reb = min(max_s, reg_cap[t] // max(min(pv[j] for j in js), 1))
+                    r = var(-w * rebate, 0, max_reb, False)
                     self.WR[(b, s)], self.RB[(b, s)] = wr, r
                     row([*st, (wr, -thr)], 0, inf)
                     row([(r, 1)] + [(c, -1) for c, _ in st], -inf, 0)
-                    row([(r, 1), (wr, -max_s)], -inf, 0)
+                    row([(r, 1), (wr, -max_reb)], -inf, 0)
 
         # Express days used along every path: a running counter per node.
         self.CNT = [0] * B
@@ -173,7 +174,10 @@ class TreeModel:
                     init = items[j]["initial"]
                     for a in range(H - 1):
                         lb[ib[a]] = ub[ib[a]] = float(init[a])
-                    row([(ib[H - 1], 1), (Ev[0, j], -pack[j])], float(init[H - 1]), float(init[H - 1]))
+                    root_terms = [(ib[H - 1], 1), (Ev[0, j], -pack[j])]
+                    if lead[j] == 0:  # a regular order of the root with no lead arrives there and then
+                        root_terms.append((Q[0, j], -pack[j]))
+                    row(root_terms, float(init[H - 1]), float(init[H - 1]))
                 else:
                     terms = [(ib[H - 1], 1), (Ev[b, j], -pack[j])]
                     if t >= lead[j]:

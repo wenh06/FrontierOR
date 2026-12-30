@@ -232,8 +232,6 @@ def _solve_milp(
         v_exp[node] = add_var(w_node * exp_fee, 0.0, 1.0, True)
         exp_terms = []
         reg_terms = []
-        exp_cnt_terms = []
-        max_exp_packs_node = 0
 
         for j, it in enumerate(items):
             pv = int(it["pack"]) * int(it["volume"])
@@ -257,14 +255,14 @@ def _solve_milp(
             e_var[node][j] = ej
             if max_e > 0:
                 exp_terms.append((ej, float(pv)))
-                exp_cnt_terms.append((ej, 1.0))
-                max_exp_packs_node += max_e
 
         if reg_terms:
             add_row(reg_terms, -highspy.kHighsInf, float(reg_cap[day]))
         if exp_terms:
-            add_row(exp_terms, -highspy.kHighsInf, float(exp_cap[day]))
-            add_row([*exp_cnt_terms, (v_exp[node], -float(max_exp_packs_node))], -highspy.kHighsInf, 0.0)
+            # The day's switch and its capacity in one row, by volume: sum_j pv_j e_j <= exp_cap * v_exp. A pack
+            # count against the sum of the per-item bounds is the same for integers and N times looser in the
+            # relaxation (v_exp at 1/N paid a 1/N share of the express fee and of the path's express days).
+            add_row([*exp_terms, (v_exp[node], -float(exp_cap[day]))], -highspy.kHighsInf, 0.0)
         else:
             col_ub[v_exp[node]] = 0.0
 
@@ -276,19 +274,25 @@ def _solve_milp(
                 continue
             z_sup = add_var(w_node * float(sup["fee"]), 0.0, 1.0, True)
             s_terms = [(q_var[node][j], 1.0) for j in j_list if col_ub[q_var[node][j]] > 0]
-            add_row([*s_terms, (z_sup, -float(max_s_packs))], -highspy.kHighsInf, 0.0)
+            s_vol = [
+                (q_var[node][j], float(items[j]["pack"] * items[j]["volume"])) for j in j_list if col_ub[q_var[node][j]] > 0
+            ]
+            # By volume against the day's regular capacity, for the same reason as the express switch above.
+            add_row([*s_vol, (z_sup, -float(reg_cap[day]))], -highspy.kHighsInf, 0.0)
 
             rebate = int(sup["rebate"])
             thresh = int(sup["threshold"])
             if rebate > 0 and max_s_packs >= thresh:
                 w_reb = add_var(0.0, 0.0, 1.0, True)
-                r_packs = add_var(-w_node * float(rebate), 0.0, float(max_s_packs), False)
+                min_pv = min(items[j]["pack"] * items[j]["volume"] for j in j_list if col_ub[q_var[node][j]] > 0)
+                max_s_reb = min(max_s_packs, reg_cap[day] // max(min_pv, 1))  # no more packs than the day admits
+                r_packs = add_var(-w_node * float(rebate), 0.0, float(max_s_reb), False)
                 # P_s >= thresh * w_reb
                 add_row([*s_terms, (w_reb, -float(thresh))], 0.0, highspy.kHighsInf)
                 # r_packs <= P_s
                 add_row([(r_packs, 1.0), *[(c, -1.0) for c, _ in s_terms]], -highspy.kHighsInf, 0.0)
                 # r_packs <= max_s_packs * w_reb
-                add_row([(r_packs, 1.0), (w_reb, -float(max_s_packs))], -highspy.kHighsInf, 0.0)
+                add_row([(r_packs, 1.0), (w_reb, -float(max_s_reb))], -highspy.kHighsInf, 0.0)
 
     # Per-path express-day limits at bottom-level nodes (day == T-1)
     first_leaf_node = (1 << (T - 1)) - 1
@@ -322,11 +326,10 @@ def _solve_milp(
                     val = float(it["initial"][r])
                     col_lb[buckets[r]] = val
                     col_ub[buckets[r]] = val
-                add_row(
-                    [(buckets[H - 1], 1.0), (e_var[0][j], -float(it["pack"]))],
-                    float(it["initial"][H - 1]),
-                    float(it["initial"][H - 1]),
-                )
+                root_terms = [(buckets[H - 1], 1.0), (e_var[0][j], -float(it["pack"]))]
+                if int(it["lead"]) == 0:  # a regular order of the root with no lead arrives there and then
+                    root_terms.append((q_var[0][j], -float(it["pack"])))
+                add_row(root_terms, float(it["initial"][H - 1]), float(it["initial"][H - 1]))
             else:
                 # Fresh bucket H-1 receives express today + regular placed `lead` days ago
                 lead = int(it["lead"])
